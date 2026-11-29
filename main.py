@@ -1048,7 +1048,10 @@ def parse_jetsoclub_feed(payload):
             link = "https://" + link[len("http://"):]
         guid = values.get("guid") or values.get("id") or link
         published = values.get("pubdate") or values.get("published") or values.get("updated") or ""
-        summary = clean_article_text(values.get("description") or values.get("summary") or values.get("content") or "")
+        summary = clean_jetsoclub_article_text(
+            values.get("description") or values.get("summary") or values.get("content") or "",
+            title,
+        )
         if title and link and guid:
             items.append({"guid": guid, "title": title, "link": link, "published": published, "summary": summary[:5000]})
     return items
@@ -1127,14 +1130,33 @@ def fetch_jetsoclub_url(url, headers=None):
     raise last_error or RuntimeError(f"JetsoClub fetch failed: {url}")
 
 
-def clean_jetsoclub_article_text(raw_text):
-    """Remove Blogger sharing/navigation leakage while preserving article text."""
+def clean_jetsoclub_article_text(raw_text, title=""):
+    """Remove Blogger ads/navigation and duplicate boilerplate while preserving article text."""
+    raw_text = re.sub(r"<!--.*?-->", "\n", raw_text or "", flags=re.DOTALL)
     cleaned_lines = []
     stop_lines = {"share", "older post", "newer post", "home", "comments"}
+    seen_lines = set()
+    title_key = clean_article_text(title).casefold()
+    ad_markers = (
+        "adsbygoogle",
+        "googletag.cmd",
+        "googletag.display",
+        "googletag.define",
+        "/9294927/",
+        "gpt-ad-",
+    )
     for line in clean_article_text(raw_text).splitlines():
         normalized = line.strip().casefold()
         if normalized in stop_lines:
             break
+        if any(marker in normalized for marker in ad_markers):
+            continue
+        if title_key and normalized == title_key:
+            continue
+        if normalized and normalized in seen_lines:
+            continue
+        if normalized:
+            seen_lines.add(normalized)
         cleaned_lines.append(line)
     return clean_article_text("\n".join(cleaned_lines))
 
@@ -1175,7 +1197,7 @@ def fetch_jetsoclub_article_content(item):
     parser = JetsoArticleTextParser()
     parser.feed(extract_jetsoclub_post_body(html_payload))
     parser.close()
-    text = clean_jetsoclub_article_text("".join(parser.parts))
+    text = clean_jetsoclub_article_text("".join(parser.parts), item.get("title", ""))
     image_urls = []
     for source in parser.image_urls:
         absolute_url = urljoin(item["link"], source)

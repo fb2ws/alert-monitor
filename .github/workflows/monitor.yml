@@ -53,6 +53,8 @@ jobs:
           FB_PAGES: ${{ vars.FB_PAGES }}
           FB_SKIP_TERMS_AILLYNOTES: ${{ vars.FB_SKIP_TERMS_AILLYNOTES }}
           JETSO_SKIP_TERMS: ${{ vars.JETSO_SKIP_TERMS }}
+          OWNDAYS_ALERTS_DISABLED: ${{ vars.OWNDAYS_ALERTS_DISABLED }}
+          JINS_ALERTS_DISABLED: ${{ vars.JINS_ALERTS_DISABLED }}
           STOP_ALERTS: ${{ vars.STOP_ALERTS }}
           # Prevent Facebook post text and diagnostics from appearing in logs.
           PRINT_STATE_REPORT: "false"

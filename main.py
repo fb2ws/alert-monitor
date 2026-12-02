@@ -14,7 +14,7 @@ from html import escape, unescape
 from html.parser import HTMLParser
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError, URLError
-from urllib.parse import quote, urljoin
+from urllib.parse import urljoin, urlsplit
 import xml.etree.ElementTree as ET
 
 from playwright.sync_api import sync_playwright
@@ -1362,8 +1362,11 @@ def build_jetsoclub_html_email(items, article_contents, image_cids=None):
 
 
 def duckduckgo_open_link(url):
-    """Return a DuckDuckGo HTTPS deep link that redirects to the official URL."""
-    return "https://duckduckgo.com/l/?uddg=" + quote(url, safe="")
+    """Return the DuckDuckGo iOS quick-link URL for the official article URL."""
+    parts = urlsplit(url)
+    if not parts.netloc:
+        return "ddgQuickLink://" + url.lstrip("/")
+    return f"ddgQuickLink://{parts.netloc}{parts.path}{('?' + parts.query) if parts.query else ''}{('#' + parts.fragment) if parts.fragment else ''}"
 
 
 def download_jetsoclub_inline_image(image_url):

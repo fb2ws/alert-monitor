@@ -21,6 +21,7 @@ import time
 from datetime import datetime, timedelta, timezone
 import urllib.error
 import urllib.request
+import urllib.parse
 import xml.etree.ElementTree as ET
 from email.mime.application import MIMEApplication
 from email.mime.multipart import MIMEMultipart
@@ -84,9 +85,12 @@ MAX_UNAVAILABLE_RETRIES = 24  # About 6 hours with a 15-minute workflow schedule
 MAX_ATTACHMENT_BYTES = 24 * 1024 * 1024
 DOWNLOAD_TIMEOUT_SECONDS = 15 * 60
 USER_AGENT = "Mozilla/5.0 (compatible; PersonalYouTubeAudioMonitor/1.0)"
-# Delay only memeHongKong so SponsorBlock has time to receive community
-# submissions. Change this value in the code while tuning the best trade-off.
-MEMEHONGKONG_DELAY_HOURS = 2.0
+# Check SponsorBlock immediately for memeHongKong instead of applying a fixed
+# delay. If no segments exist yet, retry on later workflow runs for this long.
+MEMEHONGKONG_SPONSORBLOCK_MAX_WAIT_HOURS = 3.8
+MEMEHONGKONG_SEND_WITHOUT_SEGMENTS = True
+SPONSORBLOCK_API_URL = "https://sponsor.ajay.app/api/skipSegments"
+SPONSORBLOCK_TIMEOUT_SECONDS = 20
 HONG_KONG_TIMEZONE = timezone(timedelta(hours=8), name="HKT")
 CHANNEL_PAUSE_MIN = max(0.0, float(os.environ.get("YOUTUBE_CHANNEL_PAUSE_MIN", "10")))
 CHANNEL_PAUSE_MAX = max(CHANNEL_PAUSE_MIN, float(os.environ.get("YOUTUBE_CHANNEL_PAUSE_MAX", "30")))
@@ -222,16 +226,65 @@ def hong_kong_published_text(video: dict) -> str:
     return published.astimezone(HONG_KONG_TIMEZONE).strftime("%Y-%m-%d %H:%M:%S HKT")
 
 
-def is_delayed_for_sponsorblock(channel_name: str, video: dict) -> bool:
-    """Return whether a new memeHongKong video is still inside the delay window."""
-    if channel_name != "memeHongKong" or MEMEHONGKONG_DELAY_HOURS <= 0:
-        return False
+def video_age_hours(video: dict) -> float | None:
     published = published_datetime(video)
     if published is None:
-        log(f"{channel_name}: cannot parse publication time for {video['id']}; processing without delay")
-        return False
+        return None
     age = datetime.now(timezone.utc) - published
-    return age < timedelta(hours=MEMEHONGKONG_DELAY_HOURS)
+    return max(0.0, age.total_seconds() / 3600.0)
+
+
+def sponsorblock_segments(video_id: str) -> list[dict] | None:
+    """Return submitted SponsorBlock segments, or None when the API is unavailable."""
+    query = urllib.parse.urlencode({"videoID": video_id})
+    request = urllib.request.Request(
+        f"{SPONSORBLOCK_API_URL}?{query}",
+        headers={"User-Agent": USER_AGENT, "Accept": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=SPONSORBLOCK_TIMEOUT_SECONDS) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        # SponsorBlock uses 404 when no segments have been submitted for the
+        # video. Other HTTP errors mean the availability check itself failed.
+        if exc.code == 404:
+            return []
+        log(f"SponsorBlock API HTTP {exc.code} for {video_id}; will retry later")
+        return None
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
+        log(f"SponsorBlock API check failed for {video_id}: {exc}; will retry later")
+        return None
+
+    if not isinstance(payload, list):
+        log(f"SponsorBlock API returned unexpected data for {video_id}; will retry later")
+        return None
+    return [segment for segment in payload if isinstance(segment, dict)]
+
+
+def meme_sponsorblock_decision(video: dict) -> str:
+    """Return ready, wait, or send_without_segments for one memeHongKong video."""
+    segments = sponsorblock_segments(video["id"])
+    age_hours = video_age_hours(video)
+    if segments:
+        log(f"memeHongKong: SponsorBlock ready for {video['id']} ({len(segments)} segment(s))")
+        return "ready"
+
+    if age_hours is None:
+        log(f"memeHongKong: publication time unavailable for {video['id']}; processing without SponsorBlock segments")
+        return "send_without_segments" if MEMEHONGKONG_SEND_WITHOUT_SEGMENTS else "wait"
+
+    if age_hours >= MEMEHONGKONG_SPONSORBLOCK_MAX_WAIT_HOURS and MEMEHONGKONG_SEND_WITHOUT_SEGMENTS:
+        log(
+            f"memeHongKong: SponsorBlock has no segments for {video['id']} after "
+            f"{age_hours:.1f} hour(s); sending without SponsorBlock removal"
+        )
+        return "send_without_segments"
+
+    log(
+        f"memeHongKong: SponsorBlock not ready for {video['id']} "
+        f"({age_hours:.1f}/{MEMEHONGKONG_SPONSORBLOCK_MAX_WAIT_HOURS:g} hour(s)); retrying later"
+    )
+    return "wait"
 
 
 def run_command(args: list[str], timeout: int) -> None:
@@ -514,12 +567,19 @@ def process_channel(state: dict, channel_name: str, config: dict) -> None:
         unseen = [item for item in reversed(matching) if item["id"] not in seen]
 
     if unseen and channel_name == "memeHongKong":
-        eligible = [item for item in unseen if not is_delayed_for_sponsorblock(channel_name, item)]
-        delayed_count = len(unseen) - len(eligible)
-        if delayed_count:
+        eligible = []
+        waiting_count = 0
+        for item in unseen:
+            decision = meme_sponsorblock_decision(item)
+            if decision == "wait":
+                waiting_count += 1
+            else:
+                eligible.append(item)
+        if waiting_count:
             log(
-                f"{channel_name}: deferred {delayed_count} video(s) for SponsorBlock; "
-                f"delay={MEMEHONGKONG_DELAY_HOURS:g} hour(s)"
+                f"{channel_name}: deferred {waiting_count} video(s) because SponsorBlock "
+                f"has not submitted segments yet; max wait="
+                f"{MEMEHONGKONG_SPONSORBLOCK_MAX_WAIT_HOURS:g} hour(s)"
             )
         unseen = eligible
 

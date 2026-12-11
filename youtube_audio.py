@@ -389,7 +389,22 @@ def is_youtube_temporary_error(error: Exception) -> bool:
     scheduled_premiere = "premieres in" in text or "premiere in" in text
     no_player_response = "failed to extract any player response" in text
     invalid_metadata = "yt-dlp returned invalid metadata" in text
-    return bot_challenge or scheduled_premiere or no_player_response or invalid_metadata
+    transient_network = any(marker in text for marker in (
+        "network is unreachable",
+        "connection reset by peer",
+        "connection refused",
+        "connection timed out",
+        "temporary failure in name resolution",
+        "name or service not known",
+        "failed to establish a new connection",
+    ))
+    return (
+        bot_challenge
+        or scheduled_premiere
+        or no_player_response
+        or invalid_metadata
+        or transient_network
+    )
 
 
 def is_youtube_retryable_unavailable_error(error: Exception) -> bool:

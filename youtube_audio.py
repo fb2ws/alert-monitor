@@ -14,6 +14,7 @@ import random
 import re
 import shutil
 import smtplib
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -89,6 +90,10 @@ USER_AGENT = "Mozilla/5.0 (compatible; PersonalYouTubeAudioMonitor/1.0)"
 # delay. If no segments exist yet, retry on later workflow runs for this long.
 MEMEHONGKONG_SPONSORBLOCK_MAX_WAIT_HOURS = 3.8
 MEMEHONGKONG_SEND_WITHOUT_SEGMENTS = True
+# Set to False after choosing a satisfactory wait threshold. When enabled,
+# timing samples are stored in youtube_state.json under memeHongKong.
+MEMEHONGKONG_SPONSORBLOCK_STATS_ENABLED = True
+MEMEHONGKONG_SPONSORBLOCK_STATS_MAX_SAMPLES = 100
 SPONSORBLOCK_API_URL = "https://sponsor.ajay.app/api/skipSegments"
 SPONSORBLOCK_TIMEOUT_SECONDS = 20
 HONG_KONG_TIMEZONE = timezone(timedelta(hours=8), name="HKT")
@@ -285,6 +290,51 @@ def meme_sponsorblock_decision(video: dict) -> str:
         f"({age_hours:.1f}/{MEMEHONGKONG_SPONSORBLOCK_MAX_WAIT_HOURS:g} hour(s)); retrying later"
     )
     return "wait"
+
+
+def record_sponsorblock_ready_sample(channel_state: dict, video: dict) -> None:
+    """Store first-observed SponsorBlock readiness and log average/median latency."""
+    if not MEMEHONGKONG_SPONSORBLOCK_STATS_ENABLED:
+        return
+    published = published_datetime(video)
+    if published is None:
+        log(f"memeHongKong: cannot record SponsorBlock timing for {video['id']} without publication time")
+        return
+
+    samples = channel_state.setdefault("sponsorblock_ready_hours", {})
+    if video["id"] in samples:
+        return
+
+    elapsed_hours = max(0.0, (datetime.now(timezone.utc) - published).total_seconds() / 3600.0)
+    samples[video["id"]] = round(elapsed_hours, 4)
+    while len(samples) > MEMEHONGKONG_SPONSORBLOCK_STATS_MAX_SAMPLES:
+        samples.pop(next(iter(samples)))
+
+    values = [float(value) for value in samples.values()]
+    average = statistics.mean(values)
+    median = statistics.median(values)
+    log(
+        f"memeHongKong: SponsorBlock timing sample for {video['id']}: "
+        f"{elapsed_hours:.2f} hour(s) from publication; "
+        f"samples={len(values)}, average={average:.2f} hour(s), "
+        f"median={median:.2f} hour(s)"
+    )
+
+
+def log_sponsorblock_timing_summary(channel_state: dict) -> None:
+    """Log the current timing summary when instrumentation is enabled."""
+    if not MEMEHONGKONG_SPONSORBLOCK_STATS_ENABLED:
+        return
+    samples = channel_state.get("sponsorblock_ready_hours", {})
+    if not samples:
+        return
+    values = [float(value) for value in samples.values()]
+    log(
+        f"memeHongKong: SponsorBlock timing summary: samples={len(values)}, "
+        f"average={statistics.mean(values):.2f} hour(s), "
+        f"median={statistics.median(values):.2f} hour(s), "
+        f"max={max(values):.2f} hour(s)"
+    )
 
 
 def run_command(args: list[str], timeout: int) -> None:
@@ -529,6 +579,8 @@ def process_channel(state: dict, channel_name: str, config: dict) -> None:
 
     channel_state = state["channels"].setdefault(channel_name, {"seen_ids": []})
     retry_counts = channel_state.setdefault("retry_counts", {})
+    if channel_name == "memeHongKong":
+        log_sponsorblock_timing_summary(channel_state)
     if channel_name.casefold() in RESET_CHANNELS:
         channel_state["seen_ids"] = []
         log(f"{channel_name}: one-time reset requested; existing IDs will be re-evaluated")
@@ -589,6 +641,9 @@ def process_channel(state: dict, channel_name: str, config: dict) -> None:
             if decision == "wait":
                 waiting_count += 1
             else:
+                if decision == "ready":
+                    record_sponsorblock_ready_sample(channel_state, item)
+                    save_state(state)
                 eligible.append(item)
         if waiting_count:
             log(

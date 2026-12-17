@@ -95,9 +95,7 @@ def load_facebook_skip_terms(page_url):
 FB_PAGES = load_facebook_pages()
 
 OWNDAYS_URL = "https://www.owndays.com/jp/en/products/SENICHI31?sku=6259"
-JINS_URL = "https://www.jins.com/jp/item/UMF-24A-073_285.html"
 OWNDAYS_ALERTS_DISABLED = os.environ.get("OWNDAYS_ALERTS_DISABLED", "false").lower() == "true"
-JINS_ALERTS_DISABLED = os.environ.get("JINS_ALERTS_DISABLED", "false").lower() == "true"
 STATE_FILE = "state.json"
 HK_TZ = timezone(timedelta(hours=8))
 
@@ -226,7 +224,6 @@ def load_state():
         },
         "monitors": {
             "owndays": {},
-            "jins": {},
             "fb": {},
             "eprice": {},
         },
@@ -243,7 +240,6 @@ def load_state():
     state.setdefault("monitors", {})
     state.setdefault("history", [])
     state["monitors"].setdefault("owndays", {})
-    state["monitors"].setdefault("jins", {})
     state["monitors"].setdefault("fb", {})
     state["monitors"].setdefault("eprice", {})
     state["monitors"].setdefault("hktvmall", {})
@@ -405,91 +401,6 @@ def check_owndays(page, state):
         monitor["status"] = f"ERROR: Owndays fetch/check failed; prior state preserved ({str(exc)[:120]})"
         log_event(state, "OWNDAYS", monitor["status"])
 
-    return state
-
-
-def check_jins(page, state):
-    """Alert when the JINS page shows the product can be added to cart."""
-    monitor = state["monitors"]["jins"]
-    monitor.setdefault("in_stock", False)
-    monitor.setdefault("count", 0)
-    monitor.setdefault("status", "Initializing")
-    monitor["last_check"] = get_hk_time()
-    if JINS_ALERTS_DISABLED:
-        monitor["status"] = "DISABLED: JINS notifications disabled by JINS_ALERTS_DISABLED"
-        log_event(state, "JINS", monitor["status"])
-        return state
-
-    try:
-        response = page.goto(JINS_URL, timeout=45000, wait_until="domcontentloaded")
-        page.locator("body").wait_for(state="visible", timeout=15000)
-        visible_text = page.locator("body").inner_text(timeout=15000)
-        normalized_text = shorten(visible_text, 100000)
-        update_fetch_details(monitor, response, page, normalized_text, JINS_URL)
-        if page_looks_blocked(page, normalized_text):
-            monitor["status"] = "BLOCKED: JINS showed a CAPTCHA/access check; prior stock state preserved"
-            log_event(state, "JINS", monitor["status"])
-            return state
-        if len(normalized_text) < 100:
-            monitor["status"] = "UNVERIFIED: JINS page contained too little visible text; prior stock state preserved"
-            log_event(state, "JINS", monitor["status"])
-            return state
-
-        has_add_to_cart = "カートに追加" in visible_text
-        sold_out_online = "SOLD OUT Web で購入" in visible_text
-        # JINS may render SOLD OUT text for another color/fulfilment option in
-        # the same page. The selected product is available when its active
-        # purchase control says カートに追加; do not let unrelated text turn
-        # that into a false out-of-stock result.
-        is_available = has_add_to_cart
-        monitor["availability_evidence"] = {
-            "add_to_cart_text_found": has_add_to_cart,
-            "sold_out_text_found": sold_out_online,
-        }
-        if not is_available:
-            monitor["in_stock"] = False
-            monitor["count"] = 0
-            monitor["status"] = "OK: JINS product is unavailable or SOLD OUT"
-            log_event(state, "JINS", monitor["status"])
-            return state
-
-        if not monitor["in_stock"]:
-            subject = "[ALERT] JINS Item Appears Available (1/5)"
-            body = (
-                "The monitored JINS product appears available online.\n\n"
-                f"Product: {JINS_URL}\n"
-                f"Checked: {get_hk_time()}"
-            )
-            success = send_email(subject, body)
-            if success:
-                monitor["in_stock"] = True
-                monitor["count"] = 1
-                monitor["status"] = "ALERTING: JINS product appears available; email 1/5 sent"
-                log_event(state, "JINS", monitor["status"])
-            else:
-                monitor["status"] = "EMAIL FAILED: JINS availability detected; will retry next run"
-                log_event(state, "JINS", monitor["status"])
-        elif monitor["count"] < 5:
-            reminder_number = monitor["count"] + 1
-            success = send_email(
-                f"[REMINDER] JINS Item Appears Available ({reminder_number}/5)",
-                "The monitored JINS product still appears available online.\n\n"
-                f"Product: {JINS_URL}\n"
-                f"Checked: {get_hk_time()}",
-            )
-            if success:
-                monitor["count"] = reminder_number
-                monitor["status"] = f"ALERTING: JINS availability persists; email {reminder_number}/5 sent"
-                log_event(state, "JINS", monitor["status"])
-            else:
-                monitor["status"] = "EMAIL FAILED: JINS reminder delivery failed; will retry next run"
-                log_event(state, "JINS", monitor["status"])
-        else:
-            monitor["status"] = "PAUSED: JINS availability persists; 5/5 reminders already sent"
-            log_event(state, "JINS", monitor["status"])
-    except Exception as exc:
-        monitor["status"] = f"ERROR: JINS fetch/check failed; prior stock state preserved ({str(exc)[:120]})"
-        log_event(state, "JINS", monitor["status"])
     return state
 
 
@@ -881,12 +792,10 @@ def main():
             )
 
             owndays_page = context.new_page()
-            jins_page = context.new_page()
             hktvmall_page = context.new_page()
             facebook_page = context.new_page()
             state = check_hktvmall_price(hktvmall_page, state)
             state = check_owndays(owndays_page, state)
-            state = check_jins(jins_page, state)
             for facebook_url in FB_PAGES:
                 state = check_facebook(facebook_page, facebook_url, state)
 

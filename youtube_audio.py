@@ -86,14 +86,18 @@ MAX_UNAVAILABLE_RETRIES = 24  # About 6 hours with a 15-minute workflow schedule
 MAX_ATTACHMENT_BYTES = 24 * 1024 * 1024
 DOWNLOAD_TIMEOUT_SECONDS = 15 * 60
 USER_AGENT = "Mozilla/5.0 (compatible; PersonalYouTubeAudioMonitor/1.0)"
-# Check SponsorBlock immediately for memeHongKong instead of applying a fixed
-# delay. If no segments exist yet, retry on later workflow runs for this long.
+# Check SponsorBlock immediately for memeHongKong. Until timing samples exist,
+# use the fallback wait. Afterwards, use median readiness time plus 30 minutes.
 MEMEHONGKONG_SPONSORBLOCK_MAX_WAIT_HOURS = 3.8
 MEMEHONGKONG_SEND_WITHOUT_SEGMENTS = True
 # Set to False after choosing a satisfactory wait threshold. When enabled,
 # timing samples are stored in youtube_state.json under memeHongKong.
 MEMEHONGKONG_SPONSORBLOCK_STATS_ENABLED = True
-MEMEHONGKONG_SPONSORBLOCK_STATS_MAX_SAMPLES = 100
+# Keep a rolling recent-data window rather than allowing old videos to dilute
+# the current SponsorBlock timing behavior indefinitely.
+MEMEHONGKONG_SPONSORBLOCK_STATS_MAX_SAMPLES = 20
+MEMEHONGKONG_SPONSORBLOCK_STATS_MIN_SAMPLES = 5
+MEMEHONGKONG_SPONSORBLOCK_WAIT_BUFFER_HOURS = 0.5
 SPONSORBLOCK_API_URL = "https://sponsor.ajay.app/api/skipSegments"
 SPONSORBLOCK_TIMEOUT_SECONDS = 20
 HONG_KONG_TIMEZONE = timezone(timedelta(hours=8), name="HKT")
@@ -266,10 +270,35 @@ def sponsorblock_segments(video_id: str) -> list[dict] | None:
     return [segment for segment in payload if isinstance(segment, dict)]
 
 
-def meme_sponsorblock_decision(video: dict) -> str:
+def recent_sponsorblock_values(channel_state: dict) -> list[float]:
+    """Return only the newest bounded window of valid timing samples."""
+    samples = channel_state.get("sponsorblock_ready_hours", {})
+    if not isinstance(samples, dict):
+        return []
+    values = []
+    for value in list(samples.values())[-MEMEHONGKONG_SPONSORBLOCK_STATS_MAX_SAMPLES:]:
+        try:
+            values.append(float(value))
+        except (TypeError, ValueError):
+            continue
+    return values
+
+
+def effective_sponsorblock_wait_hours(channel_state: dict) -> float:
+    """Return the current wait threshold from observed readiness statistics."""
+    if not MEMEHONGKONG_SPONSORBLOCK_STATS_ENABLED:
+        return MEMEHONGKONG_SPONSORBLOCK_MAX_WAIT_HOURS
+    values = recent_sponsorblock_values(channel_state)
+    if len(values) < MEMEHONGKONG_SPONSORBLOCK_STATS_MIN_SAMPLES:
+        return MEMEHONGKONG_SPONSORBLOCK_MAX_WAIT_HOURS
+    return statistics.median(values) + MEMEHONGKONG_SPONSORBLOCK_WAIT_BUFFER_HOURS
+
+
+def meme_sponsorblock_decision(video: dict, channel_state: dict) -> str:
     """Return ready, wait, or send_without_segments for one memeHongKong video."""
     segments = sponsorblock_segments(video["id"])
     age_hours = video_age_hours(video)
+    wait_hours = effective_sponsorblock_wait_hours(channel_state)
     if segments:
         log(f"memeHongKong: SponsorBlock ready for {video['id']} ({len(segments)} segment(s))")
         return "ready"
@@ -278,16 +307,17 @@ def meme_sponsorblock_decision(video: dict) -> str:
         log(f"memeHongKong: publication time unavailable for {video['id']}; processing without SponsorBlock segments")
         return "send_without_segments" if MEMEHONGKONG_SEND_WITHOUT_SEGMENTS else "wait"
 
-    if age_hours >= MEMEHONGKONG_SPONSORBLOCK_MAX_WAIT_HOURS and MEMEHONGKONG_SEND_WITHOUT_SEGMENTS:
+    if age_hours >= wait_hours and MEMEHONGKONG_SEND_WITHOUT_SEGMENTS:
         log(
             f"memeHongKong: SponsorBlock has no segments for {video['id']} after "
-            f"{age_hours:.1f} hour(s); sending without SponsorBlock removal"
+            f"{age_hours:.1f} hour(s); dynamic wait was {wait_hours:.2f} hour(s); "
+            "sending without SponsorBlock removal"
         )
         return "send_without_segments"
 
     log(
         f"memeHongKong: SponsorBlock not ready for {video['id']} "
-        f"({age_hours:.1f}/{MEMEHONGKONG_SPONSORBLOCK_MAX_WAIT_HOURS:g} hour(s)); retrying later"
+        f"({age_hours:.1f}/{wait_hours:.2f} hour(s)); retrying later"
     )
     return "wait"
 
@@ -328,12 +358,18 @@ def log_sponsorblock_timing_summary(channel_state: dict) -> None:
     samples = channel_state.get("sponsorblock_ready_hours", {})
     if not samples:
         return
-    values = [float(value) for value in samples.values()]
+    values = recent_sponsorblock_values(channel_state)
+    if not values:
+        return
+    effective_wait = effective_sponsorblock_wait_hours(channel_state)
     log(
         f"memeHongKong: SponsorBlock timing summary: samples={len(values)}, "
         f"average={statistics.mean(values):.2f} hour(s), "
         f"median={statistics.median(values):.2f} hour(s), "
-        f"max={max(values):.2f} hour(s)"
+        f"max={max(values):.2f} hour(s), "
+        f"active_wait={effective_wait:.2f} hour(s) "
+        f"({'dynamic' if len(values) >= MEMEHONGKONG_SPONSORBLOCK_STATS_MIN_SAMPLES else 'fallback'}; "
+        f"minimum samples={MEMEHONGKONG_SPONSORBLOCK_STATS_MIN_SAMPLES})"
     )
 
 
@@ -637,7 +673,7 @@ def process_channel(state: dict, channel_name: str, config: dict) -> None:
         eligible = []
         waiting_count = 0
         for item in unseen:
-            decision = meme_sponsorblock_decision(item)
+            decision = meme_sponsorblock_decision(item, channel_state)
             if decision == "wait":
                 waiting_count += 1
             else:
@@ -649,7 +685,7 @@ def process_channel(state: dict, channel_name: str, config: dict) -> None:
             log(
                 f"{channel_name}: deferred {waiting_count} video(s) because SponsorBlock "
                 f"has not submitted segments yet; max wait="
-                f"{MEMEHONGKONG_SPONSORBLOCK_MAX_WAIT_HOURS:g} hour(s)"
+                f"{effective_sponsorblock_wait_hours(channel_state):.2f} hour(s)"
             )
         unseen = eligible
 

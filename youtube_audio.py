@@ -97,7 +97,7 @@ MEMEHONGKONG_SPONSORBLOCK_STATS_ENABLED = True
 # the current SponsorBlock timing behavior indefinitely.
 MEMEHONGKONG_SPONSORBLOCK_STATS_MAX_SAMPLES = 20
 MEMEHONGKONG_SPONSORBLOCK_STATS_MIN_SAMPLES = 5
-MEMEHONGKONG_SPONSORBLOCK_WAIT_BUFFER_HOURS = 0.5
+MEMEHONGKONG_SPONSORBLOCK_WAIT_BUFFER_HOURS = 10 / 60
 SPONSORBLOCK_API_URL = "https://sponsor.ajay.app/api/skipSegments"
 SPONSORBLOCK_TIMEOUT_SECONDS = 20
 HONG_KONG_TIMEZONE = timezone(timedelta(hours=8), name="HKT")
@@ -105,8 +105,9 @@ CHANNEL_PAUSE_MIN = max(0.0, float(os.environ.get("YOUTUBE_CHANNEL_PAUSE_MIN", "
 CHANNEL_PAUSE_MAX = max(CHANNEL_PAUSE_MIN, float(os.environ.get("YOUTUBE_CHANNEL_PAUSE_MAX", "30")))
 METADATA_PAUSE_MIN = max(0.0, float(os.environ.get("YOUTUBE_METADATA_PAUSE_MIN", "3")))
 METADATA_PAUSE_MAX = max(METADATA_PAUSE_MIN, float(os.environ.get("YOUTUBE_METADATA_PAUSE_MAX", "10")))
-RSS_RETRIES = 4
-RSS_BACKOFF_MAX_SECONDS = 20.0
+RSS_RETRIES = 6
+RSS_BACKOFF_MAX_SECONDS = 60.0
+RSS_RETRY_JITTER_SECONDS = 2.0
 
 
 def log(message: str) -> None:
@@ -170,7 +171,11 @@ def fetch_feed(channel_id: str) -> list[dict]:
                 retry_after = float(exc.headers.get("Retry-After", "0"))
             except (AttributeError, TypeError, ValueError):
                 pass
-            delay = min(RSS_BACKOFF_MAX_SECONDS, max(retry_after, 2.0 ** attempt))
+            base_delay = max(retry_after, 2.0 ** attempt)
+            delay = min(
+                RSS_BACKOFF_MAX_SECONDS,
+                base_delay + random.uniform(0.0, RSS_RETRY_JITTER_SECONDS),
+            )
             log(
                 f"RSS HTTP {status or 'network'} for channel {channel_id}; "
                 f"retrying in {delay:.1f}s ({attempt + 1}/{RSS_RETRIES - 1})"

@@ -157,6 +157,7 @@ def youtube_api_json(endpoint: str, params: dict[str, str], context: str) -> dic
     if not YOUTUBE_DATA_API_KEY:
         raise RuntimeError("YOUTUBE_DATA_API_KEY is missing")
 
+    log(f"YouTube Data API: requesting {endpoint}.list | {context}")
     query = dict(params)
     query["key"] = YOUTUBE_DATA_API_KEY
     url = f"{YOUTUBE_API_BASE}/{endpoint}?{urllib.parse.urlencode(query)}"
@@ -171,6 +172,9 @@ def youtube_api_json(endpoint: str, params: dict[str, str], context: str) -> dic
                 payload = json.loads(response.read().decode("utf-8"))
             if not isinstance(payload, dict):
                 raise RuntimeError(f"YouTube Data API returned a non-object response for {context}")
+            response_items = payload.get("items")
+            item_count = len(response_items) if isinstance(response_items, list) else "n/a"
+            log(f"YouTube Data API: {endpoint}.list succeeded | {context} | items={item_count}")
             return payload
         except urllib.error.HTTPError as exc:
             last_error = exc
@@ -212,6 +216,23 @@ def youtube_api_json(endpoint: str, params: dict[str, str], context: str) -> dic
     raise RuntimeError(f"YouTube Data API request failed for {context}: {last_error or 'no response'}")
 
 
+def validate_youtube_api_key() -> None:
+    """Validate the configured key without exposing its value in logs."""
+    if not YOUTUBE_DATA_API_KEY:
+        raise RuntimeError("YOUTUBE_DATA_API_KEY is missing")
+    log("YouTube Data API: key is configured; value is hidden")
+    validation_channel_id = CHANNELS["HKLocalTV"]["id"]
+    payload = youtube_api_json(
+        "channels",
+        {"part": "id", "id": validation_channel_id},
+        "API key validation",
+    )
+    items = payload.get("items")
+    if not isinstance(items, list) or not items:
+        raise RuntimeError("API key was accepted but the validation channel was not returned")
+    log("YouTube Data API: key validation succeeded; API access is working")
+
+
 def fetch_feed(channel_id: str, live_only: bool = False) -> list[dict]:
     """Fetch newest uploads, optionally retaining only live-broadcast videos."""
     playlist_id = uploads_playlist_id(channel_id)
@@ -239,6 +260,10 @@ def fetch_feed(channel_id: str, live_only: bool = False) -> list[dict]:
                 "updated": published,
                 "url": f"https://www.youtube.com/watch?v={video_id}",
             })
+    log(
+        f"YouTube Data API: playlistItems.list produced {len(entries)} upload candidate(s) "
+        f"for channel {channel_id}"
+    )
     if live_only and entries:
         video_ids = ",".join(item["id"] for item in entries)
         live_payload = youtube_api_json(
@@ -254,6 +279,10 @@ def fetch_feed(channel_id: str, live_only: bool = False) -> list[dict]:
             for item in live_payload.get("items", [])
             if isinstance(item, dict) and isinstance(item.get("liveStreamingDetails"), dict)
         }
+        log(
+            f"YouTube Data API: videos.list classified {len(live_ids)} live-stream candidate(s) "
+            f"from {len(entries)} upload candidate(s) for channel {channel_id}"
+        )
         entries = [item for item in entries if item["id"] in live_ids]
     if not entries:
         if live_only:
@@ -873,6 +902,11 @@ def main() -> int:
         f"reset={','.join(sorted(RESET_CHANNELS)) or 'none'} | "
         f"bootstrap={BOOTSTRAP_ALERT} | max_per_channel={MAX_NEW_VIDEOS_PER_RUN}"
     )
+    try:
+        validate_youtube_api_key()
+    except Exception as exc:
+        log(f"YouTube Data API: key validation FAILED; {exc}")
+        return 1
     failures = []
     channel_items = list(CHANNELS.items())
     for index, (channel_name, config) in enumerate(channel_items):

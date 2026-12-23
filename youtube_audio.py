@@ -6,7 +6,6 @@ Data API is used for detection; yt-dlp downloads only the specific unseen video.
 """
 from __future__ import annotations
 
-import email.utils
 import json
 import os
 import random
@@ -106,8 +105,6 @@ MEMEHONGKONG_SPONSORBLOCK_WAIT_BUFFER_HOURS = 10 / 60
 SPONSORBLOCK_API_URL = "https://sponsor.ajay.app/api/skipSegments"
 SPONSORBLOCK_TIMEOUT_SECONDS = 20
 HONG_KONG_TIMEZONE = timezone(timedelta(hours=8), name="HKT")
-CHANNEL_PAUSE_MIN = max(0.0, float(os.environ.get("YOUTUBE_CHANNEL_PAUSE_MIN", "10")))
-CHANNEL_PAUSE_MAX = max(CHANNEL_PAUSE_MIN, float(os.environ.get("YOUTUBE_CHANNEL_PAUSE_MAX", "30")))
 METADATA_PAUSE_MIN = max(0.0, float(os.environ.get("YOUTUBE_METADATA_PAUSE_MIN", "3")))
 METADATA_PAUSE_MAX = max(METADATA_PAUSE_MIN, float(os.environ.get("YOUTUBE_METADATA_PAUSE_MAX", "10")))
 
@@ -666,7 +663,8 @@ def send_email(channel_name: str, video: dict, audio_path: Path) -> None:
 
     message = MIMEMultipart()
     subject_prefix = CHANNEL_SUBJECT_PREFIXES.get(channel_name, channel_name)
-    message["Subject"] = f"{subject_prefix}: {video['title']}"
+    subject_title = re.sub(r"[\r\n]+", " ", str(video.get("title") or "YouTube video")).strip()
+    message["Subject"] = f"{subject_prefix}: {subject_title}"
     message["From"] = user
     message["To"] = ", ".join(recipients)
     message["X-Alert-Monitor"] = "youtube-audio"
@@ -909,7 +907,7 @@ def main() -> int:
         return 1
     failures = []
     channel_items = list(CHANNELS.items())
-    for index, (channel_name, config) in enumerate(channel_items):
+    for channel_name, config in channel_items:
         if channel_name.casefold() in DISABLED_CHANNELS:
             state["channels"].setdefault(channel_name, {})["status"] = "disabled by YOUTUBE_DISABLED_CHANNELS"
             log(f"{channel_name}: disabled; feed not checked and no email sent")
@@ -925,8 +923,6 @@ def main() -> int:
                 failures.append(f"{channel_name}: {type(exc).__name__}: {exc}")
                 channel_state["status"] = f"ERROR: {type(exc).__name__}: {exc}"
                 log(f"{channel_name}: ERROR: {exc}")
-        if index < len(channel_items) - 1:
-            random_pause("next channel check", CHANNEL_PAUSE_MIN, CHANNEL_PAUSE_MAX)
     save_state(state)
     log("run summary:")
     for channel_name in CHANNELS:

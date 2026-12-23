@@ -1,13 +1,12 @@
 #!/usr/bin/env python3
 """Detect new YouTube channel uploads, download tiny audio files, and email them.
 
-Designed for authorized personal use with public YouTube videos. The feed is
-used for detection; yt-dlp downloads only the specific unseen video.
+Designed for authorized personal use with public YouTube videos. The YouTube
+Data API is used for detection; yt-dlp downloads only the specific unseen video.
 """
 from __future__ import annotations
 
 import email.utils
-import html
 import json
 import os
 import random
@@ -23,13 +22,18 @@ from datetime import datetime, timedelta, timezone
 import urllib.error
 import urllib.request
 import urllib.parse
-import xml.etree.ElementTree as ET
 from email.mime.application import MIMEApplication
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from pathlib import Path
 
-RSS_TEMPLATE = "https://www.youtube.com/feeds/videos.xml?channel_id={}"
+YOUTUBE_API_BASE = "https://www.googleapis.com/youtube/v3"
+YOUTUBE_DATA_API_KEY = os.environ.get("YOUTUBE_DATA_API_KEY", "").strip()
+YOUTUBE_API_TIMEOUT_SECONDS = 30
+YOUTUBE_API_RETRIES = 5
+YOUTUBE_API_BACKOFF_MAX_SECONDS = 30.0
+YOUTUBE_API_RETRY_JITTER_SECONDS = 2.0
+YOUTUBE_API_MAX_RESULTS = 15
 CHANNELS = {
     "HKLocalTV": {
         "id": "UCzuzpkqcLSDmqnVpkksriow",
@@ -58,6 +62,7 @@ CHANNELS = {
         "id": "UCsaaqRi_Y0a1-MmdHG7FypQ",
         "url": "https://www.youtube.com/@hkpeanutscom/streams",
         "title_contains": "大君伐",
+        "live_only": True,
     },
 }
 CHANNEL_SUBJECT_PREFIXES = {
@@ -105,9 +110,6 @@ CHANNEL_PAUSE_MIN = max(0.0, float(os.environ.get("YOUTUBE_CHANNEL_PAUSE_MIN", "
 CHANNEL_PAUSE_MAX = max(CHANNEL_PAUSE_MIN, float(os.environ.get("YOUTUBE_CHANNEL_PAUSE_MAX", "30")))
 METADATA_PAUSE_MIN = max(0.0, float(os.environ.get("YOUTUBE_METADATA_PAUSE_MIN", "3")))
 METADATA_PAUSE_MAX = max(METADATA_PAUSE_MIN, float(os.environ.get("YOUTUBE_METADATA_PAUSE_MAX", "10")))
-RSS_RETRIES = 6
-RSS_BACKOFF_MAX_SECONDS = 60.0
-RSS_RETRY_JITTER_SECONDS = 2.0
 
 
 def log(message: str) -> None:
@@ -143,29 +145,41 @@ def save_state(state: dict) -> None:
     os.replace(temporary, STATE_PATH)
 
 
-def fetch_feed(channel_id: str) -> list[dict]:
-    url = RSS_TEMPLATE.format(channel_id)
-    payload = None
+def uploads_playlist_id(channel_id: str) -> str:
+    """Convert a YouTube channel ID into its uploads playlist ID."""
+    if not channel_id.startswith("UC") or len(channel_id) < 3:
+        raise RuntimeError(f"Invalid YouTube channel ID: {channel_id}")
+    return "UU" + channel_id[2:]
+
+
+def youtube_api_json(endpoint: str, params: dict[str, str], context: str) -> dict:
+    """Call the YouTube Data API with bounded retries for transient failures."""
+    if not YOUTUBE_DATA_API_KEY:
+        raise RuntimeError("YOUTUBE_DATA_API_KEY is missing")
+
+    query = dict(params)
+    query["key"] = YOUTUBE_DATA_API_KEY
+    url = f"{YOUTUBE_API_BASE}/{endpoint}?{urllib.parse.urlencode(query)}"
     last_error = None
-    for attempt in range(RSS_RETRIES):
+    for attempt in range(YOUTUBE_API_RETRIES):
         request = urllib.request.Request(
             url,
-            headers={
-                "User-Agent": USER_AGENT,
-                "Accept": "application/atom+xml,application/xml;q=0.9,*/*;q=0.8",
-                "Cache-Control": "no-cache",
-            },
+            headers={"User-Agent": USER_AGENT, "Accept": "application/json"},
         )
         try:
-            with urllib.request.urlopen(request, timeout=30) as response:
-                payload = response.read()
-            break
-        except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError) as exc:
+            with urllib.request.urlopen(request, timeout=YOUTUBE_API_TIMEOUT_SECONDS) as response:
+                payload = json.loads(response.read().decode("utf-8"))
+            if not isinstance(payload, dict):
+                raise RuntimeError(f"YouTube Data API returned a non-object response for {context}")
+            return payload
+        except urllib.error.HTTPError as exc:
             last_error = exc
-            status = getattr(exc, "code", None)
-            retryable = status in {429, 500, 502, 503, 504} or status is None
-            if not retryable or attempt == RSS_RETRIES - 1:
-                raise RuntimeError(f"RSS request failed: {exc}") from exc
+            body = exc.read().decode("utf-8", errors="replace")
+            retryable = exc.code in {429, 500, 502, 503, 504}
+            if not retryable or attempt == YOUTUBE_API_RETRIES - 1:
+                raise RuntimeError(
+                    f"YouTube Data API request failed for {context}: HTTP {exc.code}: {body[-500:]}"
+                ) from exc
             retry_after = 0.0
             try:
                 retry_after = float(exc.headers.get("Retry-After", "0"))
@@ -173,40 +187,78 @@ def fetch_feed(channel_id: str) -> list[dict]:
                 pass
             base_delay = max(retry_after, 2.0 ** attempt)
             delay = min(
-                RSS_BACKOFF_MAX_SECONDS,
-                base_delay + random.uniform(0.0, RSS_RETRY_JITTER_SECONDS),
+                YOUTUBE_API_BACKOFF_MAX_SECONDS,
+                base_delay + random.uniform(0.0, YOUTUBE_API_RETRY_JITTER_SECONDS),
             )
             log(
-                f"RSS HTTP {status or 'network'} for channel {channel_id}; "
-                f"retrying in {delay:.1f}s ({attempt + 1}/{RSS_RETRIES - 1})"
+                f"YouTube Data API HTTP {exc.code} for {context}; "
+                f"retrying in {delay:.1f}s ({attempt + 1}/{YOUTUBE_API_RETRIES - 1})"
+            )
+            time.sleep(delay)
+        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
+            last_error = exc
+            if attempt == YOUTUBE_API_RETRIES - 1:
+                raise RuntimeError(f"YouTube Data API request failed for {context}: {exc}") from exc
+            delay = min(
+                YOUTUBE_API_BACKOFF_MAX_SECONDS,
+                (2.0 ** attempt) + random.uniform(0.0, YOUTUBE_API_RETRY_JITTER_SECONDS),
+            )
+            log(
+                f"YouTube Data API network error for {context}; "
+                f"retrying in {delay:.1f}s ({attempt + 1}/{YOUTUBE_API_RETRIES - 1})"
             )
             time.sleep(delay)
 
-    if payload is None:
-        raise RuntimeError(f"RSS request failed: {last_error or 'no response'}")
+    raise RuntimeError(f"YouTube Data API request failed for {context}: {last_error or 'no response'}")
 
-    try:
-        root = ET.fromstring(payload)
-    except ET.ParseError as exc:
-        raise RuntimeError(f"RSS XML was invalid: {exc}") from exc
 
-    atom = "{http://www.w3.org/2005/Atom}"
-    yt = "{http://www.youtube.com/xml/schemas/2015}"
+def fetch_feed(channel_id: str, live_only: bool = False) -> list[dict]:
+    """Fetch newest uploads, optionally retaining only live-broadcast videos."""
+    playlist_id = uploads_playlist_id(channel_id)
+    payload = youtube_api_json(
+        "playlistItems",
+        {
+            "part": "snippet",
+            "playlistId": playlist_id,
+            "maxResults": str(YOUTUBE_API_MAX_RESULTS),
+        },
+        f"channel {channel_id}",
+    )
     entries = []
-    for entry in root.findall(f"{atom}entry"):
-        video_id = (entry.findtext(f"{yt}videoId") or "").strip()
-        title = html.unescape((entry.findtext(f"{atom}title") or "").strip())
-        published = (entry.findtext(f"{atom}published") or "").strip()
-        updated = (entry.findtext(f"{atom}updated") or "").strip()
-        link = ""
-        for link_node in entry.findall(f"{atom}link"):
-            if link_node.attrib.get("rel", "alternate") == "alternate":
-                link = link_node.attrib.get("href", "")
-                break
-        if not link and video_id:
-            link = f"https://www.youtube.com/watch?v={video_id}"
-        if video_id and title and link:
-            entries.append({"id": video_id, "title": title, "published": published, "updated": updated, "url": link})
+    for item in payload.get("items", []):
+        snippet = item.get("snippet") or {}
+        resource = snippet.get("resourceId") or {}
+        video_id = str(resource.get("videoId") or "").strip()
+        title = str(snippet.get("title") or "").strip()
+        published = str(snippet.get("publishedAt") or "").strip()
+        if video_id and title:
+            entries.append({
+                "id": video_id,
+                "title": title,
+                "published": published,
+                "updated": published,
+                "url": f"https://www.youtube.com/watch?v={video_id}",
+            })
+    if live_only and entries:
+        video_ids = ",".join(item["id"] for item in entries)
+        live_payload = youtube_api_json(
+            "videos",
+            {
+                "part": "liveStreamingDetails",
+                "id": video_ids,
+            },
+            f"live-stream classification for channel {channel_id}",
+        )
+        live_ids = {
+            str(item.get("id") or "").strip()
+            for item in live_payload.get("items", [])
+            if isinstance(item, dict) and isinstance(item.get("liveStreamingDetails"), dict)
+        }
+        entries = [item for item in entries if item["id"] in live_ids]
+    if not entries:
+        if live_only:
+            return []
+        raise RuntimeError(f"YouTube Data API returned no uploads for channel {channel_id}")
     return entries
 
 
@@ -223,7 +275,7 @@ def safe_filename(name: str) -> str:
 
 
 def published_datetime(video: dict) -> datetime | None:
-    """Parse a YouTube Atom publication timestamp as an aware UTC datetime."""
+    """Parse a YouTube publication timestamp as an aware UTC datetime."""
     value = str(video.get("published") or "").strip()
     if not value:
         return None
@@ -510,13 +562,14 @@ def is_youtube_retryable_unavailable_error(error: Exception) -> bool:
     )
 
 
-def is_temporary_feed_error(error: Exception) -> bool:
-    """Return whether a channel feed failure should defer only that channel."""
+def is_temporary_detection_error(error: Exception) -> bool:
+    """Return whether a temporary YouTube Data API failure should defer one channel."""
     text = str(error).casefold()
     return any(marker in text for marker in (
-        "http error 429", "http error 500", "http error 502",
-        "http error 503", "http error 504", "timed out",
-        "temporary failure", "urlopen error",
+        "youtube data api request failed",
+        "http 429", "http 500", "http 502", "http 503", "http 504",
+        "timed out", "temporary failure", "urlopen error",
+        "connection reset", "network is unreachable",
     ))
 
 
@@ -614,9 +667,15 @@ def send_email(channel_name: str, video: dict, audio_path: Path) -> None:
 
 
 def process_channel(state: dict, channel_name: str, config: dict) -> None:
-    feed_items = fetch_feed(config["id"])
+    live_only = bool(config.get("live_only"))
+    feed_items = fetch_feed(config["id"], live_only=live_only)
     if not feed_items:
-        raise RuntimeError("channel RSS feed contained no videos")
+        if live_only:
+            channel_state = state["channels"].setdefault(channel_name, {"seen_ids": []})
+            channel_state["status"] = "no live-stream candidates"
+            log(f"{channel_name}: no live-stream candidates")
+            return
+        raise RuntimeError("YouTube Data API returned no channel uploads")
 
     channel_state = state["channels"].setdefault(channel_name, {"seen_ids": []})
     retry_counts = channel_state.setdefault("retry_counts", {})
@@ -632,6 +691,8 @@ def process_channel(state: dict, channel_name: str, config: dict) -> None:
     if isinstance(configured_excludes, str):
         configured_excludes = [configured_excludes]
     title_excludes = [term.strip() for term in configured_excludes if term.strip()]
+    if live_only:
+        log(f"{channel_name}: live-stream-only API filter enabled")
     matching = [
         item for item in feed_items
         if (not title_filter or title_filter.casefold() in item["title"].casefold())
@@ -823,9 +884,9 @@ def main() -> int:
             process_channel(state, channel_name, config)
         except Exception as exc:
             channel_state = state["channels"].setdefault(channel_name, {})
-            if is_temporary_feed_error(exc):
-                channel_state["status"] = f"deferred temporary RSS outage: {exc}"
-                log(f"{channel_name}: WARNING deferred because the RSS feed was temporarily unavailable: {exc}")
+            if is_temporary_detection_error(exc):
+                channel_state["status"] = f"deferred temporary YouTube Data API outage: {exc}"
+                log(f"{channel_name}: WARNING deferred because YouTube Data API was temporarily unavailable: {exc}")
             else:
                 failures.append(f"{channel_name}: {type(exc).__name__}: {exc}")
                 channel_state["status"] = f"ERROR: {type(exc).__name__}: {exc}"

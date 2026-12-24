@@ -592,7 +592,31 @@ def is_temporary_detection_error(error: Exception) -> bool:
     ))
 
 
-def create_audio(video: dict, workdir: Path) -> Path:
+def download_thumbnail(video: dict, metadata: dict, workdir: Path) -> Path | None:
+    """Download the best available YouTube thumbnail for MP3 album art.
+
+    Album art is helpful but must not prevent an otherwise valid audio alert
+    from being delivered when YouTube's thumbnail endpoint is unavailable.
+    """
+    thumbnail_url = str(metadata.get("thumbnail") or "").strip()
+    if not thumbnail_url:
+        thumbnail_url = f"https://i.ytimg.com/vi/{video['id']}/hqdefault.jpg"
+    thumbnail_path = workdir / "thumbnail"
+    request = urllib.request.Request(thumbnail_url, headers={"User-Agent": USER_AGENT})
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            thumbnail_bytes = response.read()
+        if not thumbnail_bytes:
+            raise RuntimeError("thumbnail response was empty")
+        thumbnail_path.write_bytes(thumbnail_bytes)
+        log(f"downloaded thumbnail: {video['id']} | {len(thumbnail_bytes):,} bytes")
+        return thumbnail_path
+    except Exception as exc:
+        log(f"WARNING thumbnail unavailable for {video['id']}; sending MP3 without album art: {exc}")
+        return None
+
+
+def create_audio(video: dict, metadata: dict, workdir: Path) -> Path:
     if not shutil.which("yt-dlp"):
         raise RuntimeError("yt-dlp is not installed")
     if not shutil.which("ffmpeg"):
@@ -627,22 +651,38 @@ def create_audio(video: dict, workdir: Path) -> Path:
         raise RuntimeError("yt-dlp produced an empty audio file")
     log(f"downloaded source: {video['id']} | {source.suffix.lstrip('.').upper()} | {source.stat().st_size:,} bytes")
 
+    thumbnail = download_thumbnail(video, metadata, workdir)
     output = workdir / f"{safe_filename(video['title'])}.mp3"
     # Convert to a small, broadly compatible speech-oriented MP3 so Gmail's
     # encoded attachment remains well below its 25 MB message limit.
-    run_command(
-        [
-            "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
-            "-i", str(source), "-vn", "-ac", "1", "-ar", "22050",
-            "-codec:a", "libmp3lame", "-b:a", "32k", str(output),
-        ],
-        10 * 60,
-    )
+    ffmpeg_args = [
+        "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+        "-i", str(source),
+    ]
+    if thumbnail:
+        ffmpeg_args.extend([
+            "-i", str(thumbnail),
+            "-map", "0:a:0",
+            "-map", "1:v:0",
+            "-c:v", "mjpeg",
+            "-disposition:v:0", "attached_pic",
+        ])
+    else:
+        ffmpeg_args.extend(["-map", "0:a:0"])
+    ffmpeg_args.extend([
+        "-vn" if not thumbnail else "-map_metadata", "-1",
+        "-ac", "1", "-ar", "22050",
+        "-codec:a", "libmp3lame", "-b:a", "32k", str(output),
+    ])
+    run_command(ffmpeg_args, 10 * 60)
     if not output.exists() or output.stat().st_size == 0:
         raise RuntimeError("FFmpeg produced no audio file")
     if output.stat().st_size > MAX_ATTACHMENT_BYTES:
         raise RuntimeError(f"converted audio is {output.stat().st_size} bytes, above the 24 MB safety limit")
-    log(f"converted: {video['id']} | MP3 mono 32k | {output.stat().st_size:,} bytes")
+    log(
+        f"converted: {video['id']} | MP3 mono 32k | {output.stat().st_size:,} bytes | "
+        f"album_art={'yes' if thumbnail else 'no'}"
+    )
     return output
 
 
@@ -677,11 +717,7 @@ def send_email(channel_name: str, video: dict, audio_path: Path) -> None:
     # Send both a standards-based UTF-8 title filename and an ASCII fallback.
     # The fallback protects older mail clients that cannot decode filename*.
     title_filename = f"{safe_filename(str(video.get('title') or 'youtube-audio'))}.mp3"
-    fallback_filename = re.sub(
-        r"[^A-Za-z0-9._-]+",
-        "_",
-        f"{channel_name}-{video['id']}.mp3",
-    )
+    fallback_filename = f"youtube-{video['id']}.mp3"
     encoded_title_filename = urllib.parse.quote(title_filename, safe="")
     attachment.add_header("Content-Disposition", "attachment", filename=fallback_filename)
     attachment.replace_header(
@@ -841,7 +877,7 @@ def process_channel(state: dict, channel_name: str, config: dict) -> None:
                 log(f"{channel_name}: deferred {skip_reason} {video['id']} (will retry later)")
                 continue
             with tempfile.TemporaryDirectory(prefix="youtube-audio-") as temporary_dir:
-                audio_path = create_audio(video, Path(temporary_dir))
+                audio_path = create_audio(video, metadata, Path(temporary_dir))
                 audio_bytes = audio_path.stat().st_size
                 send_email(channel_name, video, audio_path)
         except Exception as exc:

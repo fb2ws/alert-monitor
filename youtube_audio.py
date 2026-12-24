@@ -50,7 +50,7 @@ CHANNELS = {
     "WhirlingCloudsValley": {
         "id": "UCCVFgDdTfiGxQ695BxMBMUg",
         "url": "https://www.youtube.com/@WhirlingCloudsValley/videos",
-        "title_excludes": ["合集", "SP."],
+        "title_contains": "Ch.",
     },
     "LionInvestment": {
         "id": "UCgyTp-zlMz6D-6BSB9yB62A",
@@ -153,7 +153,6 @@ def youtube_api_json(endpoint: str, params: dict[str, str], context: str) -> dic
     if not YOUTUBE_DATA_API_KEY:
         raise RuntimeError("YOUTUBE_DATA_API_KEY is missing")
 
-    log(f"YouTube Data API: requesting {endpoint}.list | {context}")
     query = dict(params)
     query["key"] = YOUTUBE_DATA_API_KEY
     url = f"{YOUTUBE_API_BASE}/{endpoint}?{urllib.parse.urlencode(query)}"
@@ -168,9 +167,6 @@ def youtube_api_json(endpoint: str, params: dict[str, str], context: str) -> dic
                 payload = json.loads(response.read().decode("utf-8"))
             if not isinstance(payload, dict):
                 raise RuntimeError(f"YouTube Data API returned a non-object response for {context}")
-            response_items = payload.get("items")
-            item_count = len(response_items) if isinstance(response_items, list) else "n/a"
-            log(f"YouTube Data API: {endpoint}.list succeeded | {context} | items={item_count}")
             return payload
         except urllib.error.HTTPError as exc:
             last_error = exc
@@ -257,10 +253,7 @@ def fetch_feed(channel_id: str, live_only: bool = False, channel_name: str = "")
                 "updated": published,
                 "url": f"https://www.youtube.com/watch?v={video_id}",
             })
-    log(
-        f"YouTube Data API: playlistItems.list produced {len(entries)} upload candidate(s) "
-        f"for {channel_label}"
-    )
+    log(f"{channel_label}: YouTube Data API connected; playlistItems.list returned {len(entries)} candidate(s)")
     if live_only and entries:
         video_ids = ",".join(item["id"] for item in entries)
         live_payload = youtube_api_json(
@@ -277,8 +270,8 @@ def fetch_feed(channel_id: str, live_only: bool = False, channel_name: str = "")
             if isinstance(item, dict) and isinstance(item.get("liveStreamingDetails"), dict)
         }
         log(
-            f"YouTube Data API: videos.list classified {len(live_ids)} live-stream candidate(s) "
-            f"from {len(entries)} upload candidate(s) for {channel_label}"
+            f"{channel_label}: YouTube Data API connected; videos.list classified "
+            f"{len(live_ids)} live-stream candidate(s) from {len(entries)} candidate(s)"
         )
         entries = [item for item in entries if item["id"] in live_ids]
     if not entries:
@@ -741,13 +734,15 @@ def process_channel(state: dict, channel_name: str, config: dict) -> None:
         log(f"{channel_name}: title filter={title_filter!r} | matched={len(matching)} | skipped={len(skipped)}")
     elif title_excludes:
         log(f"{channel_name}: title exclusions={title_excludes!r} | matched={len(matching)} | skipped={len(skipped)}")
-        # Remember non-matching uploads so they are not reconsidered and
-        # reported as skipped on every run. They never trigger an email.
+    if title_filter or title_excludes:
+        # Permanently remember non-matching uploads. They never enter the
+        # email queue and should not be reconsidered on every later run.
         skipped_new_ids = {item["id"] for item in skipped if item["id"] not in seen}
         if skipped_new_ids:
             seen.update(skipped_new_ids)
             channel_state["seen_ids"] = list(seen)[-MAX_HISTORY:]
             channel_state["skipped_ids_count"] = channel_state.get("skipped_ids_count", 0) + len(skipped_new_ids)
+            log(f"{channel_name}: permanently skipped {len(skipped_new_ids)} non-matching video(s)")
             save_state(state)
 
     if initializing and not BOOTSTRAP_ALERT:
@@ -936,7 +931,6 @@ def main() -> int:
             channel_state["disabled"] = True
             channel_state["status"] = "disabled by YOUTUBE_DISABLED_CHANNELS"
             log(f"{channel_name}: disabled; feed not checked and no email sent")
-            log(f"{channel_name}: channel section complete")
             continue
         try:
             process_channel(state, channel_name, config)
@@ -949,7 +943,6 @@ def main() -> int:
                 failures.append(f"{channel_name}: {type(exc).__name__}: {exc}")
                 channel_state["status"] = f"ERROR: {type(exc).__name__}: {exc}"
                 log(f"{channel_name}: ERROR: {exc}")
-        log(f"{channel_name}: channel section complete")
     save_state(state)
     log_rule()
     log("RUN SUMMARY")

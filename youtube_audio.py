@@ -80,11 +80,6 @@ DISABLED_CHANNELS = {
     for value in re.split(r"[\n,]", os.environ.get("YOUTUBE_DISABLED_CHANNELS", ""))
     if value.strip()
 }
-RESET_CHANNELS = {
-    value.strip().lstrip("@").casefold()
-    for value in re.split(r"[\n,]", os.environ.get("YOUTUBE_RESET_CHANNELS", ""))
-    if value.strip()
-}
 MAX_HISTORY = 100
 MAX_UNAVAILABLE_RETRIES = 24  # About 6 hours with a 15-minute workflow schedule.
 MAX_ATTACHMENT_BYTES = 24 * 1024 * 1024
@@ -111,6 +106,10 @@ METADATA_PAUSE_MAX = max(METADATA_PAUSE_MIN, float(os.environ.get("YOUTUBE_METAD
 
 def log(message: str) -> None:
     print(f"[YOUTUBE] {message}", flush=True)
+
+
+def log_rule() -> None:
+    log("#" * 78)
 
 
 def random_pause(label: str, minimum: float, maximum: float) -> None:
@@ -230,8 +229,9 @@ def validate_youtube_api_key() -> None:
     log("YouTube Data API: key validation succeeded; API access is working")
 
 
-def fetch_feed(channel_id: str, live_only: bool = False) -> list[dict]:
+def fetch_feed(channel_id: str, live_only: bool = False, channel_name: str = "") -> list[dict]:
     """Fetch newest uploads, optionally retaining only live-broadcast videos."""
+    channel_label = channel_name or channel_id
     playlist_id = uploads_playlist_id(channel_id)
     payload = youtube_api_json(
         "playlistItems",
@@ -240,7 +240,7 @@ def fetch_feed(channel_id: str, live_only: bool = False) -> list[dict]:
             "playlistId": playlist_id,
             "maxResults": str(YOUTUBE_API_MAX_RESULTS),
         },
-        f"channel {channel_id}",
+        f"channel {channel_label}",
     )
     entries = []
     for item in payload.get("items", []):
@@ -259,7 +259,7 @@ def fetch_feed(channel_id: str, live_only: bool = False) -> list[dict]:
             })
     log(
         f"YouTube Data API: playlistItems.list produced {len(entries)} upload candidate(s) "
-        f"for channel {channel_id}"
+        f"for {channel_label}"
     )
     if live_only and entries:
         video_ids = ",".join(item["id"] for item in entries)
@@ -269,7 +269,7 @@ def fetch_feed(channel_id: str, live_only: bool = False) -> list[dict]:
                 "part": "liveStreamingDetails",
                 "id": video_ids,
             },
-            f"live-stream classification for channel {channel_id}",
+            f"live-stream classification for {channel_label}",
         )
         live_ids = {
             str(item.get("id") or "").strip()
@@ -278,7 +278,7 @@ def fetch_feed(channel_id: str, live_only: bool = False) -> list[dict]:
         }
         log(
             f"YouTube Data API: videos.list classified {len(live_ids)} live-stream candidate(s) "
-            f"from {len(entries)} upload candidate(s) for channel {channel_id}"
+            f"from {len(entries)} upload candidate(s) for {channel_label}"
         )
         entries = [item for item in entries if item["id"] in live_ids]
     if not entries:
@@ -695,22 +695,33 @@ def send_email(channel_name: str, video: dict, audio_path: Path) -> None:
 
 def process_channel(state: dict, channel_name: str, config: dict) -> None:
     live_only = bool(config.get("live_only"))
-    feed_items = fetch_feed(config["id"], live_only=live_only)
+    channel_state = state["channels"].setdefault(channel_name, {"seen_ids": []})
+    was_disabled = (
+        channel_state.get("disabled") is True
+        or channel_state.get("status") == "disabled by YOUTUBE_DISABLED_CHANNELS"
+    )
+    feed_items = fetch_feed(config["id"], live_only=live_only, channel_name=channel_name)
     if not feed_items:
         if live_only:
-            channel_state = state["channels"].setdefault(channel_name, {"seen_ids": []})
+            channel_state["disabled"] = False
             channel_state["status"] = "no live-stream candidates"
             log(f"{channel_name}: no live-stream candidates")
             return
         raise RuntimeError("YouTube Data API returned no channel uploads")
 
-    channel_state = state["channels"].setdefault(channel_name, {"seen_ids": []})
+    channel_state["disabled"] = False
     retry_counts = channel_state.setdefault("retry_counts", {})
     if channel_name == "memeHongKong":
         log_sponsorblock_timing_summary(channel_state)
-    if channel_name.casefold() in RESET_CHANNELS:
+    fresh_baseline = was_disabled
+    if fresh_baseline:
         channel_state["seen_ids"] = []
-        log(f"{channel_name}: one-time reset requested; existing IDs will be re-evaluated")
+        channel_state["retry_counts"] = {}
+        retry_counts = channel_state["retry_counts"]
+        log(
+            f"{channel_name}: re-enabled after being disabled; current candidates will be marked "
+            "seen without email"
+        )
     seen = set(channel_state.get("seen_ids", []))
     initializing = not seen
     title_filter = config.get("title_contains", "").strip()
@@ -746,7 +757,12 @@ def process_channel(state: dict, channel_name: str, config: dict) -> None:
         channel_state["seen_ids"] = list(seen)[-MAX_HISTORY:]
         channel_state["latest_id"] = feed_items[0]["id"]
         channel_state["latest_title"] = feed_items[0]["title"]
-        channel_state["status"] = f"initialized with {len(feed_items)} existing item(s); no email sent"
+        if fresh_baseline:
+            channel_state["status"] = (
+                f"fresh baseline initialized with {len(feed_items)} current item(s); no email sent"
+            )
+        else:
+            channel_state["status"] = f"initialized with {len(feed_items)} existing item(s); no email sent"
         save_state(state)
         log(f"{channel_name}: {channel_state['status']}")
         return
@@ -894,10 +910,13 @@ def process_channel(state: dict, channel_name: str, config: dict) -> None:
 
 def main() -> int:
     state = load_state()
+    log_rule()
+    log("YOUTUBE AUDIO MONITOR - RUN START")
+    log_rule()
     log(
         f"run started: channels={','.join(CHANNELS)} | "
         f"disabled={','.join(sorted(DISABLED_CHANNELS)) or 'none'} | "
-        f"reset={','.join(sorted(RESET_CHANNELS)) or 'none'} | "
+        "reenable_baseline=automatic | "
         f"bootstrap={BOOTSTRAP_ALERT} | max_per_channel={MAX_NEW_VIDEOS_PER_RUN}"
     )
     try:
@@ -907,10 +926,17 @@ def main() -> int:
         return 1
     failures = []
     channel_items = list(CHANNELS.items())
-    for channel_name, config in channel_items:
+    total_channels = len(channel_items)
+    for index, (channel_name, config) in enumerate(channel_items, start=1):
+        log_rule()
+        log(f"CHANNEL {index}/{total_channels}: {channel_name}")
+        log_rule()
         if channel_name.casefold() in DISABLED_CHANNELS:
-            state["channels"].setdefault(channel_name, {})["status"] = "disabled by YOUTUBE_DISABLED_CHANNELS"
+            channel_state = state["channels"].setdefault(channel_name, {})
+            channel_state["disabled"] = True
+            channel_state["status"] = "disabled by YOUTUBE_DISABLED_CHANNELS"
             log(f"{channel_name}: disabled; feed not checked and no email sent")
+            log(f"{channel_name}: channel section complete")
             continue
         try:
             process_channel(state, channel_name, config)
@@ -923,11 +949,17 @@ def main() -> int:
                 failures.append(f"{channel_name}: {type(exc).__name__}: {exc}")
                 channel_state["status"] = f"ERROR: {type(exc).__name__}: {exc}"
                 log(f"{channel_name}: ERROR: {exc}")
+        log(f"{channel_name}: channel section complete")
     save_state(state)
-    log("run summary:")
+    log_rule()
+    log("RUN SUMMARY")
+    log_rule()
     for channel_name in CHANNELS:
         channel_state = state["channels"].get(channel_name, {})
-        log(f"  {channel_name}: {channel_state.get('status', 'not processed')}")
+        log(f"{channel_name}: {channel_state.get('status', 'not processed')}")
+    log_rule()
+    log("YOUTUBE AUDIO MONITOR - RUN END")
+    log_rule()
     if failures:
         return 1
     return 0

@@ -21,7 +21,7 @@ from datetime import datetime, timedelta, timezone
 import urllib.error
 import urllib.request
 import urllib.parse
-from email.mime.application import MIMEApplication
+from email.mime.audio import MIMEAudio
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from pathlib import Path
@@ -671,12 +671,26 @@ def send_email(channel_name: str, video: dict, audio_path: Path) -> None:
     )
     message.attach(MIMEText(body, "plain", "utf-8"))
     with audio_path.open("rb") as audio_file:
-        subtype = "mpeg" if audio_path.suffix.lower() == ".mp3" else "octet-stream"
-        attachment = MIMEApplication(audio_file.read(), _subtype=subtype)
-    attachment.add_header("Content-Disposition", "attachment", filename=audio_path.name)
+        if audio_path.suffix.lower() != ".mp3":
+            raise RuntimeError(f"expected an MP3 attachment, got {audio_path.name}")
+        attachment = MIMEAudio(audio_file.read(), _subtype="mpeg")
+    # Send both a standards-based UTF-8 title filename and an ASCII fallback.
+    # The fallback protects older mail clients that cannot decode filename*.
+    title_filename = f"{safe_filename(str(video.get('title') or 'youtube-audio'))}.mp3"
+    fallback_filename = re.sub(
+        r"[^A-Za-z0-9._-]+",
+        "_",
+        f"{channel_name}-{video['id']}.mp3",
+    )
+    encoded_title_filename = urllib.parse.quote(title_filename, safe="")
+    attachment.add_header("Content-Disposition", "attachment", filename=fallback_filename)
+    attachment.replace_header(
+        "Content-Disposition",
+        f'attachment; filename="{fallback_filename}"; filename*=utf-8\'\'{encoded_title_filename}',
+    )
     message.attach(attachment)
 
-    log(f"sending email: {channel_name} | {video['id']} | {audio_path.name}")
+    log(f"sending email: {channel_name} | {video['id']} | attachment={title_filename}")
     with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=30) as server:
         server.login(user, password)
         refused = server.sendmail(user, recipients, message.as_string())

@@ -36,6 +36,8 @@ JETSO_BATCH_SIZE = 4
 JETSO_MAX_SAVED_GUIDS = 200
 JETSO_ARTICLE_RETRIES = 3
 JETSO_ARTICLE_DELAY_SECONDS = 1.25
+JETSO_IMAGE_RETRIES = 2
+JETSO_IMAGE_RETRY_DELAY_SECONDS = 1.5
 JETSO_MAX_IMAGE_BYTES = 8 * 1024 * 1024
 JETSO_MAX_ARTICLE_IMAGES = 20
 JETSO_MAX_TOTAL_IMAGE_BYTES = 15 * 1024 * 1024
@@ -1519,24 +1521,36 @@ def download_jetsoclub_inline_image(image_url):
 
 
 def download_jetsotoday_inline_image(image_url):
-    """Download one JetsoToday image for inline email display."""
+    """Download one JetsoToday image, retrying transient and CDN failures."""
     if not image_url:
         return None
-    status, headers, payload = fetch_jetsoclub_url(
-        image_url,
-        {"Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8", "Referer": "https://www.jetsotoday.com/"},
-    )
-    content_type = headers.get("Content-Type", "").split(";", 1)[0].strip().casefold()
-    if status != 200 or not content_type.startswith("image/") or len(payload) > JETSO_MAX_IMAGE_BYTES:
-        return None
-    subtype = content_type.split("/", 1)[1]
-    if subtype == "jpg":
-        subtype = "jpeg"
-    try:
-        MIMEImage(payload, _subtype=subtype)
-    except (TypeError, ValueError):
-        return None
-    return payload, subtype
+    last_error = None
+    for attempt in range(JETSO_IMAGE_RETRIES):
+        try:
+            status, headers, payload = fetch_jetsoclub_url(
+                image_url,
+                {"Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8", "Referer": "https://www.jetsotoday.com/"},
+            )
+            content_type = headers.get("Content-Type", "").split(";", 1)[0].strip().casefold()
+            if status != 200 or not content_type.startswith("image/") or len(payload) > JETSO_MAX_IMAGE_BYTES:
+                raise RuntimeError(f"invalid image response HTTP {status} ({content_type or 'no content type'})")
+            subtype = content_type.split("/", 1)[1]
+            if subtype == "jpg":
+                subtype = "jpeg"
+            MIMEImage(payload, _subtype=subtype)
+            return payload, subtype
+        except (HTTPError, URLError, TimeoutError, OSError, RuntimeError, TypeError, ValueError) as exc:
+            last_error = exc
+            if attempt == JETSO_IMAGE_RETRIES - 1:
+                break
+            delay = JETSO_IMAGE_RETRY_DELAY_SECONDS * (attempt + 1)
+            print(
+                f"[JETSOTODAY] Image fetch failed for {image_url}; retrying in {delay:.1f}s "
+                f"({attempt + 1}/{JETSO_IMAGE_RETRIES - 1}): {str(exc)[:120]}",
+                flush=True,
+            )
+            time.sleep(delay)
+    raise last_error or RuntimeError(f"JetsoToday image fetch failed: {image_url}")
 
 
 def load_jetsoclub_skip_terms():

@@ -909,6 +909,9 @@ def html_to_text(raw_html):
 
 def eprice_http_get(url, headers=None):
     """Fetch a URL with a polite, identifiable, bounded request."""
+    # RSS and lazy-image attributes can contain an invisible BOM/control
+    # character; urllib rejects those characters before making the request.
+    url = re.sub(r"[\x00-\x1f\x7f\ufeff]", "", str(url)).strip()
     request_headers = {
         "User-Agent": "Mozilla/5.0 (compatible; ePriceMonitor/1.0; +https://github.com/)",
         "Accept": "application/rss+xml, application/xml, text/xml, text/html;q=0.9, */*;q=0.8",
@@ -1111,6 +1114,7 @@ def parse_jetsotoday_feed(payload):
         summary = clean_jetsoclub_article_text(
             encoded_html or values.get("summary") or values.get("content") or "",
             title,
+            jetso_today=True,
         )
         if title and link and guid:
             items.append({
@@ -1280,7 +1284,7 @@ def fetch_jetsoclub_url(url, headers=None):
     raise last_error or RuntimeError(f"JetsoClub fetch failed: {url}")
 
 
-def clean_jetsoclub_article_text(raw_text, title=""):
+def clean_jetsoclub_article_text(raw_text, title="", jetso_today=False):
     """Remove Blogger ads/navigation and duplicate boilerplate while preserving article text."""
     raw_text = re.sub(r"<!--.*?-->", "\n", raw_text or "", flags=re.DOTALL)
     raw_text = re.sub(r"<[^>]+>", "\n", raw_text)
@@ -1301,8 +1305,17 @@ def clean_jetsoclub_article_text(raw_text, title=""):
     )
     for line in clean_article_text(raw_text).splitlines():
         normalized = line.strip().casefold()
+        if jetso_today and normalized.startswith("資料／圖片來源"):
+            break
         if normalized in stop_lines:
             break
+        if jetso_today and (
+            normalized == "advertisements"
+            or normalized.startswith("主頁 »")
+            or normalized.startswith("#")
+            or normalized.startswith("»")
+        ):
+            continue
         if any(marker in normalized for marker in ad_markers):
             continue
         if title_key and normalized == title_key:
@@ -1313,6 +1326,26 @@ def clean_jetsoclub_article_text(raw_text, title=""):
             seen_lines.add(normalized)
         cleaned_lines.append(line)
     return clean_article_text("\n".join(cleaned_lines))
+
+
+def extract_jetsotoday_detail_links(raw_html, base_url):
+    """Extract article CTA anchors whose visible label starts with » ."""
+    links = []
+    pattern = re.compile(
+        r"<a\b[^>]*\bhref\s*=\s*['\"]([^'\"]+)['\"][^>]*>(.*?)</a\s*>",
+        re.IGNORECASE | re.DOTALL,
+    )
+    for href, raw_label in pattern.findall(raw_html or ""):
+        label = clean_article_text(re.sub(r"<[^>]+>", " ", raw_label))
+        if not label.lstrip().startswith("»"):
+            continue
+        link = urljoin(base_url, unescape(href).strip())
+        if link.startswith("javascript:") or "addtoany" in link.casefold():
+            continue
+        record = {"label": label, "link": link}
+        if record not in links:
+            links.append(record)
+    return links
 
 
 def extract_jetsoclub_post_body(raw_html):
@@ -1386,7 +1419,10 @@ def fetch_jetsotoday_article_content(item):
     parser = JetsoArticleTextParser()
     parser.feed(html_payload)
     parser.close()
-    text = clean_jetsoclub_article_text("".join(parser.parts), item.get("title", ""))
+    text = clean_jetsoclub_article_text(
+        "".join(parser.parts), item.get("title", ""), jetso_today=True
+    )
+    detail_links = extract_jetsotoday_detail_links(html_payload, item["link"])
     image_urls = list(item.get("image_urls", []))
     # If RSS has no usable image, use the page's featured og:image. Scanning
     # every page image would also collect related-article thumbnails and site
@@ -1403,10 +1439,11 @@ def fetch_jetsotoday_article_content(item):
     return {
         "text": (text or item.get("summary") or fallback_text)[:5000],
         "image_urls": image_urls,
+        "detail_links": detail_links,
     }
 
 
-def build_jetsoclub_email(items, article_texts=None):
+def build_jetsoclub_email(items, article_texts=None, article_contents=None):
     """Build the plain-text fallback for one four-item digest batch."""
     lines = []
     for index, item in enumerate(items, start=1):
@@ -1416,6 +1453,8 @@ def build_jetsoclub_email(items, article_texts=None):
             lines.extend(["   內容:", f"   {article_text}"])
         elif article_texts is not None:
             lines.append("   內容: 暫時未能讀取文章文字")
+        for detail in (article_contents or {}).get(item["guid"], {}).get("detail_links", []):
+            lines.append(f"   {detail['label']}: {duckduckgo_open_link(detail['link'])}")
         lines.extend([
             f"   連結: {item['link']}",
             f"   DuckDuckGo 開啟: {duckduckgo_open_link(item['link'])}",
@@ -1426,7 +1465,7 @@ def build_jetsoclub_email(items, article_texts=None):
 
 
 def build_jetsoclub_html_email(items, article_contents, image_cids=None):
-    """Build an HTML digest with each downloaded image below its article text."""
+    """Build an HTML digest with each downloaded image directly below its title."""
     sections = [
         '<html><body style="font-family:Arial,sans-serif;line-height:1.6">',
     ]
@@ -1435,13 +1474,15 @@ def build_jetsoclub_html_email(items, article_contents, image_cids=None):
         content = article_contents.get(item["guid"], {})
         text = content.get("text") or "暫時未能讀取文章文字"
         paragraphs = "<br>".join(escape(text).splitlines())
-        sections.extend([
-            f'<h3>{index}. {escape(item["title"])}</h3>',
-            f'<div>{paragraphs}</div>',
-        ])
+        sections.append(f'<h3>{index}. {escape(item["title"])}</h3>')
         cids = image_cids.get(item["guid"], [])
         for cid in cids:
             sections.append(f'<p style="text-align:center"><img src="cid:{escape(cid)}" alt="{escape(item["title"])}" style="display:block;max-width:100%;height:auto;margin:12px auto"></p>')
+        sections.append(f'<div>{paragraphs}</div>')
+        for detail in content.get("detail_links", []):
+            detail_label = escape(detail["label"])
+            detail_ddg = escape(duckduckgo_open_link(detail["link"]), quote=True)
+            sections.append(f'<p><a href="{detail_ddg}" target="_blank" rel="noopener noreferrer">{detail_label}</a></p>')
         sections.extend([
             f'<p><a href="{escape(item["link"], quote=True)}" target="_blank" rel="noopener noreferrer">查看文章</a>'
             f' &nbsp;|&nbsp; <a href="{escape(duckduckgo_open_link(item["link"]), quote=True)}" target="_blank" rel="noopener noreferrer">DuckDuckGo 開啟</a></p>',
@@ -1747,7 +1788,7 @@ def check_jetsotoday(state):
 
     success = send_html_email(
         "JetsoToday 最新情報",
-        build_jetsoclub_email(batch, article_texts),
+        build_jetsoclub_email(batch, article_texts, article_contents),
         build_jetsoclub_html_email(batch, article_contents, image_cids),
         inline_images,
     )

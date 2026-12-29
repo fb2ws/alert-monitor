@@ -31,6 +31,7 @@ EPRICE_BOOTSTRAP_ALERT = os.environ.get("EPRICE_BOOTSTRAP_ALERT", "false").lower
 EPRICE_MAX_SAVED_GUIDS = 100
 EPRICE_HTTP_TIMEOUT = 30
 JETSO_RSS_URL = "https://www.jetsoclub.com/feeds/posts/default?alt=rss&max-results=40"
+JETSOTODAY_RSS_URL = "https://www.jetsotoday.com/feed/"
 JETSO_BATCH_SIZE = 4
 JETSO_MAX_SAVED_GUIDS = 200
 JETSO_ARTICLE_RETRIES = 3
@@ -244,6 +245,7 @@ def load_state():
     state["monitors"].setdefault("eprice", {})
     state["monitors"].setdefault("hktvmall", {})
     state["monitors"].setdefault("jetsoclub", {})
+    state["monitors"].setdefault("jetsotoday", {})
     state["system"].setdefault("total_runs", 0)
     state["system"]["timezone"] = "Asia/Hong_Kong (UTC+8)"
     return state
@@ -764,6 +766,7 @@ def main():
 
     state = check_eprice_rss(state)
     state = check_jetsoclub(state)
+    state = check_jetsotoday(state)
 
     try:
         with sync_playwright() as playwright:
@@ -1062,6 +1065,62 @@ def parse_jetsoclub_feed(payload):
     return items
 
 
+def parse_jetsotoday_feed(payload):
+    """Parse JetsoToday WordPress RSS entries into newest-first records."""
+    if isinstance(payload, bytes):
+        payload = payload.decode("utf-8", errors="replace")
+    payload = re.sub(r"[\x00-\x08\x0B\x0C\x0E-\x1F]", "", payload)
+    # Some WordPress feed descriptions contain a bare '&' outside CDATA. Do
+    # not alter CDATA article text; repair only XML markup/text where a bare
+    # ampersand makes ElementTree reject the entire feed.
+    chunks = re.split(r"(<!\[CDATA\[.*?\]\]>)", payload, flags=re.DOTALL | re.IGNORECASE)
+    valid_entity = re.compile(r"&(?!#\d+;|#x[0-9a-fA-F]+;|amp;|lt;|gt;|quot;|apos;)")
+    payload = "".join(
+        chunk if index % 2 else valid_entity.sub("&amp;", chunk)
+        for index, chunk in enumerate(chunks)
+    )
+    root = ET.fromstring(payload)
+    items = []
+    for element in root.iter():
+        if element.tag.rsplit("}", 1)[-1].casefold() not in {"item", "entry"}:
+            continue
+        values = {}
+        links = []
+        for child in list(element):
+            child_name = child.tag.rsplit("}", 1)[-1].casefold()
+            if child_name in {
+                "title", "guid", "id", "pubdate", "published", "updated",
+                "description", "summary", "content",
+            }:
+                values[child_name] = "".join(child.itertext()).strip()
+            elif child_name == "link":
+                href = child.attrib.get("href", "").strip()
+                text = (child.text or "").strip()
+                if href:
+                    links.append(href)
+                elif text:
+                    links.append(text)
+        title = clean_article_text(values.get("title", ""))
+        link = urljoin("https://www.jetsotoday.com/", links[0]) if links else ""
+        if link.startswith("http://www.jetsotoday.com/"):
+            link = "https://" + link[len("http://"):]
+        guid = link or values.get("guid") or values.get("id")
+        published = values.get("pubdate") or values.get("published") or values.get("updated") or ""
+        summary = clean_jetsoclub_article_text(
+            values.get("description") or values.get("summary") or values.get("content") or "",
+            title,
+        )
+        if title and link and guid:
+            items.append({
+                "guid": guid,
+                "title": title,
+                "link": link,
+                "published": published,
+                "summary": summary[:5000],
+            })
+    return items
+
+
 class JetsoArticleTextParser(HTMLParser):
     """Extract post-body text and its first relevant image, excluding page chrome."""
 
@@ -1086,7 +1145,15 @@ class JetsoArticleTextParser(HTMLParser):
             self.ignored_depth += 1
             return
         classes = set((attrs.get("class") or "").split())
-        if self.target_depth is None and any("post-body" in value.casefold() for value in classes):
+        itemprop = (attrs.get("itemprop") or "").casefold()
+        content_classes = {
+            "post-body", "entry-content", "post-content", "article-content",
+            "article-body", "single-post-content",
+        }
+        if self.target_depth is None and (
+            any(any(marker in value.casefold() for marker in content_classes) for value in classes)
+            or itemprop == "articlebody"
+        ):
             self.target_depth = self.depth
         if self.target_depth is not None and self.ignored_depth == 0 and tag.casefold() in ArticleTextParser.BLOCK_TAGS:
             self.parts.append("\n")
@@ -1225,6 +1292,34 @@ def fetch_jetsoclub_article_text(item):
     return fetch_jetsoclub_article_content(item)["text"]
 
 
+def fetch_jetsotoday_article_content(item):
+    """Fetch clean JetsoToday article text and relevant inline image URLs."""
+    status, _headers, payload = fetch_jetsoclub_url(
+        item["link"],
+        {"Accept": "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8", "Referer": "https://www.jetsotoday.com/"},
+    )
+    if status != 200:
+        raise RuntimeError(f"article HTTP status {status}")
+    parser = JetsoArticleTextParser()
+    parser.feed(payload.decode("utf-8", errors="replace"))
+    parser.close()
+    text = clean_jetsoclub_article_text("".join(parser.parts), item.get("title", ""))
+    image_urls = []
+    for source in parser.image_urls:
+        absolute_url = urljoin(item["link"], source)
+        if absolute_url not in image_urls:
+            image_urls.append(absolute_url)
+        if len(image_urls) >= JETSO_MAX_ARTICLE_IMAGES:
+            break
+    if not text and not image_urls and not item.get("summary"):
+        raise RuntimeError("JetsoToday article body was empty")
+    fallback_text = "本文主要以圖片提供內容，請查看下方圖片。" if image_urls else ""
+    return {
+        "text": (text or item.get("summary") or fallback_text)[:5000],
+        "image_urls": image_urls,
+    }
+
+
 def build_jetsoclub_email(items, article_texts=None):
     """Build the plain-text fallback for one four-item digest batch."""
     lines = []
@@ -1283,6 +1378,27 @@ def download_jetsoclub_inline_image(image_url):
     if not image_url:
         return None
     status, headers, payload = fetch_jetsoclub_url(image_url, {"Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8", "Referer": "https://www.jetsoclub.com/"})
+    content_type = headers.get("Content-Type", "").split(";", 1)[0].strip().casefold()
+    if status != 200 or not content_type.startswith("image/") or len(payload) > JETSO_MAX_IMAGE_BYTES:
+        return None
+    subtype = content_type.split("/", 1)[1]
+    if subtype == "jpg":
+        subtype = "jpeg"
+    try:
+        MIMEImage(payload, _subtype=subtype)
+    except (TypeError, ValueError):
+        return None
+    return payload, subtype
+
+
+def download_jetsotoday_inline_image(image_url):
+    """Download one JetsoToday image for inline email display."""
+    if not image_url:
+        return None
+    status, headers, payload = fetch_jetsoclub_url(
+        image_url,
+        {"Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8", "Referer": "https://www.jetsotoday.com/"},
+    )
     content_type = headers.get("Content-Type", "").split(";", 1)[0].strip().casefold()
     if status != 200 or not content_type.startswith("image/") or len(payload) > JETSO_MAX_IMAGE_BYTES:
         return None
@@ -1425,6 +1541,131 @@ def check_jetsoclub(state):
     monitor["latest_title"] = batch[-1]["title"]
     monitor["status"] = f"ALERTING: JetsoClub digest of {JETSO_BATCH_SIZE} new title(s) sent"
     log_event(state, "JETSOCLUB", monitor["status"])
+    return state
+
+
+def check_jetsotoday(state):
+    """Queue JetsoToday articles and email one digest per four new entries."""
+    monitor = state["monitors"]["jetsotoday"]
+    monitor.setdefault("seen_guids", [])
+    monitor.setdefault("pending_items", [])
+    monitor.setdefault("status", "Initializing")
+    monitor["last_check"] = get_hk_time()
+    try:
+        status, headers, payload = fetch_jetsoclub_url(
+            JETSOTODAY_RSS_URL,
+            {"Accept": "application/rss+xml, application/xml, text/xml;q=0.9, */*;q=0.8"},
+        )
+        items = parse_jetsotoday_feed(payload)
+        if not items:
+            raise RuntimeError("JetsoToday feed contained no valid title-link entries")
+        monitor["fetch"] = {
+            "when": get_hk_time(),
+            "url": JETSOTODAY_RSS_URL,
+            "http_status": status,
+            "content_type": headers.get("Content-Type", ""),
+            "bytes": len(payload),
+        }
+    except (HTTPError, URLError, TimeoutError, OSError, ET.ParseError, RuntimeError) as exc:
+        monitor["status"] = f"ERROR: JetsoToday feed fetch/parse failed; pending items preserved ({str(exc)[:160]})"
+        log_event(state, "JETSOTODAY", monitor["status"])
+        return state
+
+    seen = set(monitor.get("seen_guids", []))
+    pending = monitor.get("pending_items", [])
+    skip_terms = load_jetsoclub_skip_terms()
+    monitor["skip_terms"] = skip_terms
+
+    pending_ids = {item.get("guid") for item in pending}
+    kept_pending = []
+    for item in pending:
+        if any(term.casefold() in item.get("title", "").casefold() for term in skip_terms):
+            seen.add(item["guid"])
+        else:
+            kept_pending.append(item)
+    pending = kept_pending
+    pending_ids = {item.get("guid") for item in pending}
+
+    if not seen and not pending:
+        monitor["seen_guids"] = [item["guid"] for item in items[:JETSO_MAX_SAVED_GUIDS]]
+        monitor["latest_guid"] = items[0]["guid"]
+        monitor["latest_title"] = items[0]["title"]
+        monitor["status"] = f"INITIALIZED: Saved {len(items)} existing JetsoToday article(s); no email sent"
+        log_event(state, "JETSOTODAY", monitor["status"])
+        return state
+
+    skipped_count = 0
+    for item in reversed(items):
+        if item["guid"] in seen or item["guid"] in pending_ids:
+            continue
+        if any(term.casefold() in item["title"].casefold() for term in skip_terms):
+            seen.add(item["guid"])
+            skipped_count += 1
+            continue
+        pending.append(item)
+    pending = pending[-JETSO_MAX_SAVED_GUIDS:]
+    monitor["seen_guids"] = list(seen)[-JETSO_MAX_SAVED_GUIDS:]
+    monitor["pending_items"] = pending
+    if len(pending) < JETSO_BATCH_SIZE:
+        skipped_note = f"; skipped {skipped_count} configured-term title(s)" if skipped_count else ""
+        monitor["status"] = f"OK: {len(pending)}/{JETSO_BATCH_SIZE} new JetsoToday article(s) queued; waiting for batch{skipped_note}"
+        log_event(state, "JETSOTODAY", monitor["status"])
+        return state
+
+    batch = pending[-JETSO_BATCH_SIZE:]
+    pending_remainder = pending[:-JETSO_BATCH_SIZE]
+    article_contents = {}
+    article_texts = {}
+    inline_images = []
+    image_cids = {}
+    total_image_bytes = 0
+    for index, item in enumerate(batch):
+        try:
+            if index:
+                time.sleep(JETSO_ARTICLE_DELAY_SECONDS)
+            content = fetch_jetsotoday_article_content(item)
+            article_contents[item["guid"]] = content
+            article_texts[item["guid"]] = content["text"]
+        except (HTTPError, URLError, TimeoutError, OSError, RuntimeError) as exc:
+            log_event(state, "JETSOTODAY", f"Article text fetch failed for {item['link']}; title/link retained ({str(exc)[:120]})")
+            article_texts[item["guid"]] = item.get("summary", "")
+            article_contents[item["guid"]] = {"text": item.get("summary", ""), "image_urls": []}
+            continue
+
+        for image_index, image_url in enumerate(content.get("image_urls", []), start=1):
+            try:
+                image_result = download_jetsotoday_inline_image(image_url)
+                if not image_result:
+                    continue
+                image_data, image_subtype = image_result
+                if total_image_bytes + len(image_data) > JETSO_MAX_TOTAL_IMAGE_BYTES:
+                    log_event(state, "JETSOTODAY", f"Inline image budget reached; skipped image {image_index} for {item['link']}")
+                    break
+                cid = "jetsotoday-" + hashlib.sha256(f"{item['guid']}:{image_url}".encode("utf-8")).hexdigest()[:16]
+                image_cids.setdefault(item["guid"], []).append(cid)
+                inline_images.append((cid, image_data, image_subtype))
+                total_image_bytes += len(image_data)
+            except (HTTPError, URLError, TimeoutError, OSError, RuntimeError) as exc:
+                log_event(state, "JETSOTODAY", f"Inline image fetch failed for {image_url}; remaining images continue ({str(exc)[:120]})")
+
+    success = send_html_email(
+        "JetsoToday 最新情報",
+        build_jetsoclub_email(batch, article_texts),
+        build_jetsoclub_html_email(batch, article_contents, image_cids),
+        inline_images,
+    )
+    if not success:
+        monitor["status"] = "EMAIL FAILED: JetsoToday batch retained for retry"
+        log_event(state, "JETSOTODAY", monitor["status"])
+        return state
+
+    seen.update(item["guid"] for item in batch)
+    monitor["seen_guids"] = list(seen)[-JETSO_MAX_SAVED_GUIDS:]
+    monitor["pending_items"] = pending_remainder
+    monitor["latest_guid"] = batch[-1]["guid"]
+    monitor["latest_title"] = batch[-1]["title"]
+    monitor["status"] = f"ALERTING: JetsoToday digest of {JETSO_BATCH_SIZE} new article(s) sent"
+    log_event(state, "JETSOTODAY", monitor["status"])
     return state
 
 

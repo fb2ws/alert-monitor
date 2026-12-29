@@ -1121,7 +1121,26 @@ def parse_jetsotoday_feed(payload):
                 "summary": summary[:5000],
                 "image_urls": image_urls,
             })
-    return items
+    def publication_sort_key(pair):
+        index, item = pair
+        raw = item.get("published", "")
+        parsed = None
+        try:
+            parsed = parsedate_to_datetime(raw)
+        except (TypeError, ValueError, OverflowError):
+            try:
+                parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+            except (TypeError, ValueError):
+                pass
+        if parsed is not None:
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=timezone.utc)
+            return (1, parsed.timestamp(), -index)
+        return (0, 0, -index)
+
+    # Do not rely on WordPress feed order: explicitly put the newest
+    # publication timestamp first, while preserving feed order as a fallback.
+    return [item for _index, item in sorted(enumerate(items), key=publication_sort_key, reverse=True)]
 
 
 def extract_jetso_image_urls(raw_html, base_url):
@@ -1143,14 +1162,29 @@ def extract_jetso_image_urls(raw_html, base_url):
             or ""
         ).strip()
         if not source:
-            srcset = attributes.get("srcset", "").split(",")
-            source = srcset[0].strip().split(" ", 1)[0] if srcset else ""
+            srcset = (attributes.get("srcset") or attributes.get("data-srcset") or "").split(",")
+            # Prefer the largest candidate, which is normally the final
+            # candidate in WordPress's ascending-width srcset.
+            source = srcset[-1].strip().split(" ", 1)[0] if srcset else ""
         absolute_url = urljoin(base_url, source) if source and not source.startswith("data:") else ""
         if not absolute_url or "addtoany" in absolute_url.casefold() or absolute_url in image_urls:
             continue
         image_urls.append(absolute_url)
         if len(image_urls) >= JETSO_MAX_ARTICLE_IMAGES:
             break
+    # WordPress commonly exposes the featured image only as og:image, not as
+    # an image inside the RSS content or the lazy-loaded article body.
+    metadata_urls = []
+    for match in re.finditer(
+        r"<meta\b[^>]*(?:property|name)\s*=\s*['\"](?:og:image|twitter:image)['\"][^>]*content\s*=\s*['\"]([^'\"]+)",
+        raw_html or "",
+        flags=re.IGNORECASE,
+    ):
+        absolute_url = urljoin(base_url, match.group(1).strip())
+        if absolute_url and not absolute_url.startswith("data:") and absolute_url not in metadata_urls:
+            metadata_urls.append(absolute_url)
+    if metadata_urls:
+        return metadata_urls[:JETSO_MAX_ARTICLE_IMAGES]
     return image_urls
 
 
@@ -1168,7 +1202,8 @@ class JetsoArticleTextParser(HTMLParser):
     def handle_starttag(self, tag, attrs):
         attrs = dict(attrs)
         self.depth += 1
-        if tag.casefold() == "img" and self.target_depth is not None and not self.ignored_depth:
+        # Capture lazy images even when WordPress wraps them in <noscript>.
+        if tag.casefold() == "img" and self.target_depth is not None:
             source = (
                 attrs.get("src")
                 or attrs.get("data-src")
@@ -1176,6 +1211,9 @@ class JetsoArticleTextParser(HTMLParser):
                 or attrs.get("data-original")
                 or ""
             ).strip()
+            if not source:
+                srcset = (attrs.get("srcset") or attrs.get("data-srcset") or "").split(",")
+                source = srcset[-1].strip().split(" ", 1)[0] if srcset else ""
             if source and not source.startswith("data:"):
                 self.image_urls.append(source)
         if tag.casefold() == "img":
@@ -1188,7 +1226,7 @@ class JetsoArticleTextParser(HTMLParser):
         content_classes = {
             "post-body", "entry-content", "post-content", "article-content",
             "article-body", "single-post-content", "td-post-content",
-            "article__content", "post__content",
+            "article__content", "post__content", "entry",
         }
         if self.target_depth is None and (
             any(any(marker in value.casefold() for marker in content_classes) for value in classes)
@@ -1247,7 +1285,10 @@ def clean_jetsoclub_article_text(raw_text, title=""):
     raw_text = re.sub(r"<!--.*?-->", "\n", raw_text or "", flags=re.DOTALL)
     raw_text = re.sub(r"<[^>]+>", "\n", raw_text)
     cleaned_lines = []
-    stop_lines = {"share", "older post", "newer post", "home", "comments"}
+    stop_lines = {
+        "share", "older post", "newer post", "home", "comments",
+        "the post", "appeared first on",
+    }
     seen_lines = set()
     title_key = clean_article_text(title).casefold()
     ad_markers = (
@@ -1341,17 +1382,21 @@ def fetch_jetsotoday_article_content(item):
     )
     if status != 200:
         raise RuntimeError(f"article HTTP status {status}")
+    html_payload = payload.decode("utf-8", errors="replace")
     parser = JetsoArticleTextParser()
-    parser.feed(payload.decode("utf-8", errors="replace"))
+    parser.feed(html_payload)
     parser.close()
     text = clean_jetsoclub_article_text("".join(parser.parts), item.get("title", ""))
     image_urls = list(item.get("image_urls", []))
-    for source in parser.image_urls:
-        absolute_url = urljoin(item["link"], source)
-        if absolute_url not in image_urls:
-            image_urls.append(absolute_url)
-        if len(image_urls) >= JETSO_MAX_ARTICLE_IMAGES:
-            break
+    # If RSS has no usable image, use the page's featured og:image. Scanning
+    # every page image would also collect related-article thumbnails and site
+    # chrome, so parser images are only a final fallback.
+    if not image_urls:
+        page_images = extract_jetso_image_urls(html_payload, item["link"])
+        if page_images:
+            image_urls.append(page_images[0])
+        elif parser.image_urls:
+            image_urls.append(urljoin(item["link"], parser.image_urls[0]))
     if not text and not image_urls and not item.get("summary"):
         raise RuntimeError("JetsoToday article body was empty")
     fallback_text = "本文主要以圖片提供內容，請查看下方圖片。" if image_urls else ""
@@ -1614,6 +1659,13 @@ def check_jetsotoday(state):
 
     seen = set(monitor.get("seen_guids", []))
     pending = monitor.get("pending_items", [])
+    current_by_guid = {item["guid"]: item for item in items}
+    # Upgrade records queued before the richer content:encoded and image
+    # extraction logic was added.
+    pending = [
+        {**pending_item, **current_by_guid.get(pending_item.get("guid"), {})}
+        for pending_item in pending
+    ]
     skip_terms = load_jetsoclub_skip_terms()
     monitor["skip_terms"] = skip_terms
 
@@ -1653,7 +1705,8 @@ def check_jetsotoday(state):
         log_event(state, "JETSOTODAY", monitor["status"])
         return state
 
-    batch = pending[-JETSO_BATCH_SIZE:]
+    # pending is oldest-to-newest; deliver the newest article first.
+    batch = list(reversed(pending[-JETSO_BATCH_SIZE:]))
     pending_remainder = pending[:-JETSO_BATCH_SIZE]
     article_contents = {}
     article_texts = {}
@@ -1706,8 +1759,8 @@ def check_jetsotoday(state):
     seen.update(item["guid"] for item in batch)
     monitor["seen_guids"] = list(seen)[-JETSO_MAX_SAVED_GUIDS:]
     monitor["pending_items"] = pending_remainder
-    monitor["latest_guid"] = batch[-1]["guid"]
-    monitor["latest_title"] = batch[-1]["title"]
+    monitor["latest_guid"] = batch[0]["guid"]
+    monitor["latest_title"] = batch[0]["title"]
     monitor["status"] = f"ALERTING: JetsoToday digest of {JETSO_BATCH_SIZE} new article(s) sent"
     log_event(state, "JETSOTODAY", monitor["status"])
     return state

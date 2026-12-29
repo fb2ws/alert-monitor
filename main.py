@@ -1090,7 +1090,7 @@ def parse_jetsotoday_feed(payload):
             child_name = child.tag.rsplit("}", 1)[-1].casefold()
             if child_name in {
                 "title", "guid", "id", "pubdate", "published", "updated",
-                "description", "summary", "content",
+                "description", "summary", "content", "encoded",
             }:
                 values[child_name] = "".join(child.itertext()).strip()
             elif child_name == "link":
@@ -1106,8 +1106,10 @@ def parse_jetsotoday_feed(payload):
             link = "https://" + link[len("http://"):]
         guid = link or values.get("guid") or values.get("id")
         published = values.get("pubdate") or values.get("published") or values.get("updated") or ""
+        encoded_html = values.get("encoded") or values.get("description") or ""
+        image_urls = extract_jetso_image_urls(encoded_html, link)
         summary = clean_jetsoclub_article_text(
-            values.get("description") or values.get("summary") or values.get("content") or "",
+            encoded_html or values.get("summary") or values.get("content") or "",
             title,
         )
         if title and link and guid:
@@ -1117,8 +1119,39 @@ def parse_jetsotoday_feed(payload):
                 "link": link,
                 "published": published,
                 "summary": summary[:5000],
+                "image_urls": image_urls,
             })
     return items
+
+
+def extract_jetso_image_urls(raw_html, base_url):
+    """Extract deduplicated article images from RSS HTML, including lazy images."""
+    image_urls = []
+    for tag in re.findall(r"<img\b[^>]*>", raw_html or "", flags=re.IGNORECASE):
+        attributes = dict(
+            re.findall(
+                r"([A-Za-z_:][-A-Za-z0-9_:.]*)\s*=\s*['\"]([^'\"]+)['\"]",
+                tag,
+                flags=re.IGNORECASE,
+            )
+        )
+        source = (
+            attributes.get("src")
+            or attributes.get("data-src")
+            or attributes.get("data-lazy-src")
+            or attributes.get("data-original")
+            or ""
+        ).strip()
+        if not source:
+            srcset = attributes.get("srcset", "").split(",")
+            source = srcset[0].strip().split(" ", 1)[0] if srcset else ""
+        absolute_url = urljoin(base_url, source) if source and not source.startswith("data:") else ""
+        if not absolute_url or "addtoany" in absolute_url.casefold() or absolute_url in image_urls:
+            continue
+        image_urls.append(absolute_url)
+        if len(image_urls) >= JETSO_MAX_ARTICLE_IMAGES:
+            break
+    return image_urls
 
 
 class JetsoArticleTextParser(HTMLParser):
@@ -1136,7 +1169,13 @@ class JetsoArticleTextParser(HTMLParser):
         attrs = dict(attrs)
         self.depth += 1
         if tag.casefold() == "img" and self.target_depth is not None and not self.ignored_depth:
-            source = (attrs.get("src") or attrs.get("data-src") or "").strip()
+            source = (
+                attrs.get("src")
+                or attrs.get("data-src")
+                or attrs.get("data-lazy-src")
+                or attrs.get("data-original")
+                or ""
+            ).strip()
             if source and not source.startswith("data:"):
                 self.image_urls.append(source)
         if tag.casefold() == "img":
@@ -1148,7 +1187,8 @@ class JetsoArticleTextParser(HTMLParser):
         itemprop = (attrs.get("itemprop") or "").casefold()
         content_classes = {
             "post-body", "entry-content", "post-content", "article-content",
-            "article-body", "single-post-content",
+            "article-body", "single-post-content", "td-post-content",
+            "article__content", "post__content",
         }
         if self.target_depth is None and (
             any(any(marker in value.casefold() for marker in content_classes) for value in classes)
@@ -1205,6 +1245,7 @@ def fetch_jetsoclub_url(url, headers=None):
 def clean_jetsoclub_article_text(raw_text, title=""):
     """Remove Blogger ads/navigation and duplicate boilerplate while preserving article text."""
     raw_text = re.sub(r"<!--.*?-->", "\n", raw_text or "", flags=re.DOTALL)
+    raw_text = re.sub(r"<[^>]+>", "\n", raw_text)
     cleaned_lines = []
     stop_lines = {"share", "older post", "newer post", "home", "comments"}
     seen_lines = set()
@@ -1304,7 +1345,7 @@ def fetch_jetsotoday_article_content(item):
     parser.feed(payload.decode("utf-8", errors="replace"))
     parser.close()
     text = clean_jetsoclub_article_text("".join(parser.parts), item.get("title", ""))
-    image_urls = []
+    image_urls = list(item.get("image_urls", []))
     for source in parser.image_urls:
         absolute_url = urljoin(item["link"], source)
         if absolute_url not in image_urls:
@@ -1629,7 +1670,10 @@ def check_jetsotoday(state):
         except (HTTPError, URLError, TimeoutError, OSError, RuntimeError) as exc:
             log_event(state, "JETSOTODAY", f"Article text fetch failed for {item['link']}; title/link retained ({str(exc)[:120]})")
             article_texts[item["guid"]] = item.get("summary", "")
-            article_contents[item["guid"]] = {"text": item.get("summary", ""), "image_urls": []}
+            article_contents[item["guid"]] = {
+                "text": item.get("summary", ""),
+                "image_urls": item.get("image_urls", []),
+            }
             continue
 
         for image_index, image_url in enumerate(content.get("image_urls", []), start=1):

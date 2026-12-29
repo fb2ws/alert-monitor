@@ -100,6 +100,8 @@ MEMEHONGKONG_SPONSORBLOCK_WAIT_BUFFER_HOURS = 10 / 60
 SPONSORBLOCK_API_URL = "https://sponsor.ajay.app/api/skipSegments"
 SPONSORBLOCK_TIMEOUT_SECONDS = 20
 WHIRLINGCLOUDSVALLEY_TRIM_TAIL_SECONDS = 3 * 60
+HKPEANUTSCOM_TRIM_HEAD_SECONDS = 90
+HKPEANUTSCOM_TRIM_TAIL_SECONDS = 30
 HONG_KONG_TIMEZONE = timezone(timedelta(hours=8), name="HKT")
 METADATA_PAUSE_MIN = max(0.0, float(os.environ.get("YOUTUBE_METADATA_PAUSE_MIN", "3")))
 METADATA_PAUSE_MAX = max(METADATA_PAUSE_MIN, float(os.environ.get("YOUTUBE_METADATA_PAUSE_MAX", "10")))
@@ -621,6 +623,7 @@ def create_audio(
     video: dict,
     metadata: dict,
     workdir: Path,
+    trim_head_seconds: int = 0,
     trim_tail_seconds: int = 0,
 ) -> Path:
     if not shutil.which("yt-dlp"):
@@ -659,12 +662,24 @@ def create_audio(
 
     thumbnail = download_thumbnail(video, metadata, workdir)
     output = workdir / f"{safe_filename(video['title'])}.mp3"
+    duration = metadata.get("duration")
+    try:
+        duration = float(duration)
+    except (TypeError, ValueError):
+        duration = 0.0
+    requested_trim_seconds = trim_head_seconds + trim_tail_seconds
+    can_trim = requested_trim_seconds > 0 and duration > requested_trim_seconds
+    keep_seconds = duration - requested_trim_seconds if can_trim else 0.0
     # Convert to a small, broadly compatible speech-oriented MP3 so Gmail's
     # encoded attachment remains well below its 25 MB message limit.
     ffmpeg_args = [
         "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
-        "-i", str(source),
     ]
+    if can_trim and trim_head_seconds > 0:
+        # Input seeking trims only the audio source; placing -ss after the
+        # thumbnail input can discard the single-frame attached picture.
+        ffmpeg_args.extend(["-ss", f"{trim_head_seconds:.3f}"])
+    ffmpeg_args.extend(["-i", str(source)])
     if thumbnail:
         ffmpeg_args.extend([
             "-i", str(thumbnail),
@@ -675,24 +690,22 @@ def create_audio(
         ])
     else:
         ffmpeg_args.extend(["-map", "0:a:0"])
-    duration = metadata.get("duration")
-    trim_applied = 0
-    try:
-        duration = float(duration)
-    except (TypeError, ValueError):
-        duration = 0.0
-    if trim_tail_seconds > 0 and duration > trim_tail_seconds:
-        keep_seconds = duration - trim_tail_seconds
-        ffmpeg_args.extend(["-t", f"{keep_seconds:.3f}"])
-        trim_applied = trim_tail_seconds
+    trim_head_applied = 0
+    trim_tail_applied = 0
+    if can_trim:
+        if trim_head_seconds > 0:
+            trim_head_applied = trim_head_seconds
+        if trim_tail_seconds > 0:
+            ffmpeg_args.extend(["-t", f"{keep_seconds:.3f}"])
+            trim_tail_applied = trim_tail_seconds
         log(
-            f"trimming final {trim_tail_seconds}s from {video['id']} | "
-            f"duration={duration:.1f}s | keeping={keep_seconds:.1f}s"
+            f"trimming {trim_head_applied}s from start and {trim_tail_applied}s from end "
+            f"of {video['id']} | duration={duration:.1f}s | keeping={keep_seconds:.1f}s"
         )
-    elif trim_tail_seconds > 0:
+    elif requested_trim_seconds > 0:
         log(
-            f"tail trim skipped for {video['id']} | duration={duration:.1f}s is not "
-            f"longer than {trim_tail_seconds}s"
+            f"trim skipped for {video['id']} | duration={duration:.1f}s is not longer "
+            f"than requested {requested_trim_seconds}s"
         )
     ffmpeg_args.extend([
         "-vn" if not thumbnail else "-map_metadata", "-1",
@@ -706,7 +719,8 @@ def create_audio(
         raise RuntimeError(f"converted audio is {output.stat().st_size} bytes, above the 24 MB safety limit")
     log(
         f"converted: {video['id']} | MP3 mono 32k | {output.stat().st_size:,} bytes | "
-        f"album_art={'yes' if thumbnail else 'no'} | tail_trim={trim_applied}s"
+        f"album_art={'yes' if thumbnail else 'no'} | "
+        f"head_trim={trim_head_applied}s | tail_trim={trim_tail_applied}s"
     )
     return output
 
@@ -905,12 +919,20 @@ def process_channel(state: dict, channel_name: str, config: dict) -> None:
                 trim_tail_seconds = (
                     WHIRLINGCLOUDSVALLEY_TRIM_TAIL_SECONDS
                     if channel_name == "WhirlingCloudsValley"
+                    else HKPEANUTSCOM_TRIM_TAIL_SECONDS
+                    if channel_name == "hkpeanutscom"
+                    else 0
+                )
+                trim_head_seconds = (
+                    HKPEANUTSCOM_TRIM_HEAD_SECONDS
+                    if channel_name == "hkpeanutscom"
                     else 0
                 )
                 audio_path = create_audio(
                     video,
                     metadata,
                     Path(temporary_dir),
+                    trim_head_seconds=trim_head_seconds,
                     trim_tail_seconds=trim_tail_seconds,
                 )
                 audio_bytes = audio_path.stat().st_size

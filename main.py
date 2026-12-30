@@ -14,7 +14,7 @@ from html import escape, unescape
 from html.parser import HTMLParser
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError, URLError
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import quote, urljoin, urlsplit, urlunsplit
 import xml.etree.ElementTree as ET
 
 from playwright.sync_api import sync_playwright
@@ -914,6 +914,19 @@ def eprice_http_get(url, headers=None):
     # RSS and lazy-image attributes can contain an invisible BOM/control
     # character; urllib rejects those characters before making the request.
     url = re.sub(r"[\x00-\x1f\x7f\ufeff]", "", str(url)).strip()
+    # urllib requires an ASCII request target. Percent-encode Unicode in the
+    # path/query while preserving existing URL delimiters and percent escapes.
+    # This covers image URLs such as .../20170901-Beauté-Season.jpg.
+    parts = urlsplit(url)
+    url = urlunsplit(
+        (
+            parts.scheme,
+            parts.netloc,
+            quote(parts.path, safe="/%:@-._~!$&'()*+,;=%"),
+            quote(parts.query, safe="=&/%:@-._~!$'()*+,;?%"),
+            parts.fragment,
+        )
+    )
     request_headers = {
         "User-Agent": "Mozilla/5.0 (compatible; ePriceMonitor/1.0; +https://github.com/)",
         "Accept": "application/rss+xml, application/xml, text/xml, text/html;q=0.9, */*;q=0.8",

@@ -24,6 +24,7 @@ import urllib.parse
 from email.mime.audio import MIMEAudio
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
+from email.header import Header
 from pathlib import Path
 
 YOUTUBE_API_BASE = "https://www.googleapis.com/youtube/v3"
@@ -753,16 +754,13 @@ def send_email(channel_name: str, video: dict, audio_path: Path) -> None:
         if audio_path.suffix.lower() != ".mp3":
             raise RuntimeError(f"expected an MP3 attachment, got {audio_path.name}")
         attachment = MIMEAudio(audio_file.read(), _subtype="mpeg")
-    # Send both a standards-based UTF-8 title filename and an ASCII fallback.
-    # The fallback protects older mail clients that cannot decode filename*.
+    # Use an explicit RFC2047 filename rather than Python's automatic RFC2231
+    # filename* parameter. The latter was displayed literally by iPhone Mail
+    # for the hkpeanuts attachment. RFC2047 is decoded by Gmail web and keeps
+    # the Chinese title available as the actual MP3 filename.
     title_filename = f"{safe_filename(str(video.get('title') or 'youtube-audio'))}.mp3"
-    fallback_filename = f"youtube-{video['id']}.mp3"
-    encoded_title_filename = urllib.parse.quote(title_filename, safe="")
-    attachment.add_header("Content-Disposition", "attachment", filename=fallback_filename)
-    attachment.replace_header(
-        "Content-Disposition",
-        f'attachment; filename="{fallback_filename}"; filename*=utf-8\'\'{encoded_title_filename}',
-    )
+    encoded_filename = Header(title_filename, "utf-8").encode()
+    attachment["Content-Disposition"] = f'attachment; filename="{encoded_filename}"'
     message.attach(attachment)
 
     log(f"sending email: {channel_name} | {video['id']} | attachment={title_filename}")

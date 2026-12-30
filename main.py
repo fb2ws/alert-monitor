@@ -1070,6 +1070,21 @@ def parse_jetsoclub_feed(payload):
     return items
 
 
+def canonical_jetsotoday_id(value):
+    """Return a stable identity for a JetsoToday article or URL."""
+    raw = re.sub(r"[\x00-\x1f\x7f\ufeff]", "", str(value or "")).strip()
+    if not raw:
+        return ""
+    parts = urlsplit(raw)
+    if not parts.netloc:
+        return raw
+    scheme = (parts.scheme or "https").casefold()
+    netloc = parts.netloc.casefold()
+    path = parts.path.rstrip("/") or "/"
+    # Fragments never identify a different WordPress article.
+    return f"{scheme}://{netloc}{path}{('?' + parts.query) if parts.query else ''}"
+
+
 def parse_jetsotoday_feed(payload):
     """Parse JetsoToday WordPress RSS entries into newest-first records."""
     if isinstance(payload, bytes):
@@ -1109,7 +1124,8 @@ def parse_jetsotoday_feed(payload):
         link = urljoin("https://www.jetsotoday.com/", links[0]) if links else ""
         if link.startswith("http://www.jetsotoday.com/"):
             link = "https://" + link[len("http://"):]
-        guid = link or values.get("guid") or values.get("id")
+        link = canonical_jetsotoday_id(link)
+        guid = link or canonical_jetsotoday_id(values.get("guid") or values.get("id"))
         published = values.get("pubdate") or values.get("published") or values.get("updated") or ""
         encoded_html = values.get("encoded") or values.get("description") or ""
         image_urls = extract_jetso_image_urls(encoded_html, link)
@@ -1146,7 +1162,18 @@ def parse_jetsotoday_feed(payload):
 
     # Do not rely on WordPress feed order: explicitly put the newest
     # publication timestamp first, while preserving feed order as a fallback.
-    return [item for _index, item in sorted(enumerate(items), key=publication_sort_key, reverse=True)]
+    ordered = [item for _index, item in sorted(enumerate(items), key=publication_sort_key, reverse=True)]
+    unique = []
+    unique_ids = set()
+    for item in ordered:
+        identity = canonical_jetsotoday_id(item.get("guid") or item.get("link"))
+        if not identity or identity in unique_ids:
+            continue
+        item["guid"] = identity
+        item["link"] = canonical_jetsotoday_id(item.get("link")) or item["link"]
+        unique_ids.add(identity)
+        unique.append(item)
+    return unique
 
 
 def extract_jetso_image_urls(raw_html, base_url):
@@ -1712,9 +1739,29 @@ def check_jetsotoday(state):
         log_event(state, "JETSOTODAY", monitor["status"])
         return state
 
-    seen = set(monitor.get("seen_guids", []))
-    pending = monitor.get("pending_items", [])
-    current_by_guid = {item["guid"]: item for item in items}
+    seen = {
+        canonical_jetsotoday_id(value)
+        for value in monitor.get("seen_guids", [])
+        if canonical_jetsotoday_id(value)
+    }
+    pending = []
+    pending_ids = set()
+    for pending_item in monitor.get("pending_items", []):
+        identity = canonical_jetsotoday_id(
+            pending_item.get("guid") or pending_item.get("link")
+        )
+        if not identity or identity in pending_ids or identity in seen:
+            continue
+        normalized_item = dict(pending_item)
+        normalized_item["guid"] = identity
+        normalized_item["link"] = canonical_jetsotoday_id(
+            normalized_item.get("link")
+        ) or normalized_item.get("link", "")
+        pending.append(normalized_item)
+        pending_ids.add(identity)
+    current_by_guid = {
+        canonical_jetsotoday_id(item["guid"]): item for item in items
+    }
     # Upgrade records queued before the richer content:encoded and image
     # extraction logic was added.
     pending = [
@@ -1818,6 +1865,9 @@ def check_jetsotoday(state):
     monitor["latest_title"] = batch[0]["title"]
     monitor["status"] = f"ALERTING: JetsoToday digest of {JETSO_BATCH_SIZE} new article(s) sent"
     log_event(state, "JETSOTODAY", monitor["status"])
+    # Commit this delivery before later browser-based monitors run. If a
+    # later monitor fails, the already-sent JetsoToday batch must not repeat.
+    save_state(state)
     return state
 
 

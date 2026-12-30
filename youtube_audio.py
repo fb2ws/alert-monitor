@@ -626,6 +626,7 @@ def create_audio(
     workdir: Path,
     trim_head_seconds: int = 0,
     trim_tail_seconds: int = 0,
+    id3_title: str | None = None,
 ) -> Path:
     if not shutil.which("yt-dlp"):
         raise RuntimeError("yt-dlp is not installed")
@@ -713,6 +714,10 @@ def create_audio(
         "-ac", "1", "-ar", "22050",
         "-codec:a", "libmp3lame", "-b:a", "32k", str(output),
     ])
+    if id3_title:
+        # Write a UTF-8 ID3v2 title while keeping the attachment filename
+        # ASCII-safe for the hkpeanuts iPhone/VLC compatibility workaround.
+        ffmpeg_args[-1:-1] = ["-metadata", f"title={id3_title}"]
     run_command(ffmpeg_args, 10 * 60)
     if not output.exists() or output.stat().st_size == 0:
         raise RuntimeError("FFmpeg produced no audio file")
@@ -721,7 +726,8 @@ def create_audio(
     log(
         f"converted: {video['id']} | MP3 mono 32k | {output.stat().st_size:,} bytes | "
         f"album_art={'yes' if thumbnail else 'no'} | "
-        f"head_trim={trim_head_applied}s | tail_trim={trim_tail_applied}s"
+        f"head_trim={trim_head_applied}s | tail_trim={trim_tail_applied}s | "
+        f"id3_title={'yes' if id3_title else 'no'}"
     )
     return output
 
@@ -937,6 +943,7 @@ def process_channel(state: dict, channel_name: str, config: dict) -> None:
                     Path(temporary_dir),
                     trim_head_seconds=trim_head_seconds,
                     trim_tail_seconds=trim_tail_seconds,
+                    id3_title=video.get("title") if channel_name == "hkpeanutscom" else None,
                 )
                 audio_bytes = audio_path.stat().st_size
                 send_email(channel_name, video, audio_path)

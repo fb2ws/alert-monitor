@@ -754,13 +754,18 @@ def send_email(channel_name: str, video: dict, audio_path: Path) -> None:
         if audio_path.suffix.lower() != ".mp3":
             raise RuntimeError(f"expected an MP3 attachment, got {audio_path.name}")
         attachment = MIMEAudio(audio_file.read(), _subtype="mpeg")
-    # Use an explicit RFC2047 filename rather than Python's automatic RFC2231
-    # filename* parameter. The latter was displayed literally by iPhone Mail
-    # for the hkpeanuts attachment. RFC2047 is decoded by Gmail web and keeps
-    # the Chinese title available as the actual MP3 filename.
-    title_filename = f"{safe_filename(str(video.get('title') or 'youtube-audio'))}.mp3"
-    encoded_filename = Header(title_filename, "utf-8").encode()
-    attachment["Content-Disposition"] = f'attachment; filename="{encoded_filename}"'
+    if channel_name == "hkpeanutscom":
+        # iPhone Mail still fails to decode the Chinese filename for this
+        # channel only. Use the proven ASCII fallback for hkpeanuts while
+        # retaining Chinese filenames for every other channel.
+        title_filename = f"youtube-{video['id']}.mp3"
+        attachment.add_header("Content-Disposition", "attachment", filename=title_filename)
+    else:
+        # Other channels retain their Chinese title filenames using explicit
+        # RFC2047 encoding instead of Python's problematic filename* form.
+        title_filename = f"{safe_filename(str(video.get('title') or 'youtube-audio'))}.mp3"
+        encoded_filename = Header(title_filename, "utf-8").encode()
+        attachment["Content-Disposition"] = f'attachment; filename="{encoded_filename}"'
     message.attach(attachment)
 
     log(f"sending email: {channel_name} | {video['id']} | attachment={title_filename}")

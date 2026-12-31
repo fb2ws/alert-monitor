@@ -1107,6 +1107,23 @@ def normalize_jetsotoday_title(value):
     return " ".join(normalized.casefold().split())
 
 
+def log_jetsotoday_sent_title_history(state, monitor, context=""):
+    """Log the complete rolling sent-title history for operational visibility."""
+    titles = [str(title).strip() for title in monitor.get("sent_titles", []) if str(title).strip()]
+    label = f" ({context})" if context else ""
+    log_event(
+        state,
+        "JETSOTODAY",
+        f"Sent-title history{label}: {len(titles)}/{JETSOTODAY_SENT_TITLE_HISTORY_SIZE} stored",
+    )
+    if not titles:
+        log_event(state, "JETSOTODAY", "0. (empty)")
+        return
+    for index, title in enumerate(titles, start=1):
+        clean_title = title.replace(chr(10), " ").replace(chr(13), " ")
+        log_event(state, "JETSOTODAY", f"{index}. {clean_title}")
+
+
 def parse_jetsotoday_feed(payload):
     """Parse JetsoToday WordPress RSS entries into newest-first records."""
     if isinstance(payload, bytes):
@@ -1789,6 +1806,7 @@ def check_jetsotoday(state):
     monitor.setdefault("sent_titles", [])
     monitor.setdefault("status", "Initializing")
     monitor["last_check"] = get_hk_time()
+    log_jetsotoday_sent_title_history(state, monitor, context="loaded")
     try:
         status, headers, payload = fetch_jetsoclub_url(
             JETSOTODAY_RSS_URL,
@@ -2010,16 +2028,7 @@ def check_jetsotoday(state):
         ]
         sent_titles.append(title)
     monitor["sent_titles"] = sent_titles[-JETSOTODAY_SENT_TITLE_HISTORY_SIZE:]
-    history_text = " | ".join(
-        f"{index}. {title.replace(chr(10), ' ').replace(chr(13), ' ')}"
-        for index, title in enumerate(monitor["sent_titles"], start=1)
-    )
-    log_event(
-        state,
-        "JETSOTODAY",
-        f"Sent-title history ({len(monitor['sent_titles'])}/{JETSOTODAY_SENT_TITLE_HISTORY_SIZE}): "
-        f"{history_text or '(empty)'}",
-    )
+    log_jetsotoday_sent_title_history(state, monitor, context="after successful email")
     monitor["latest_guid"] = batch[0]["guid"]
     monitor["latest_title"] = batch[0]["title"]
     monitor["status"] = f"ALERTING: JetsoToday digest of {JETSO_BATCH_SIZE} new article(s) sent"

@@ -41,6 +41,8 @@ JETSO_IMAGE_RETRY_DELAY_SECONDS = 1.5
 JETSO_MAX_IMAGE_BYTES = 8 * 1024 * 1024
 JETSO_MAX_ARTICLE_IMAGES = 20
 JETSO_MAX_TOTAL_IMAGE_BYTES = 15 * 1024 * 1024
+JETSOTODAY_MAX_ARTICLE_AGE_DAYS = 3
+JETSOTODAY_SENT_TITLE_HISTORY_SIZE = 20
 
 HKTVMALL_PRODUCT_URL = "https://www.hktvmall.com/hktv/zh/main/%E5%8F%AF%E5%8F%A3%E5%8F%AF%E6%A8%82%E5%AE%98%E6%96%B9%E6%97%97%E8%89%A6%E5%BA%97/s/H1108001/%E8%B6%85%E7%B4%9A%E5%B7%BF%E5%A0%B4/%E8%B6%85%E7%B4%9A%E5%B8%82%E5%A0%B4/%E9%A3%B2%E5%93%81-%E5%8D%B3%E6%B2%96%E9%A3%B2%E5%93%81/%E6%B1%BD%E6%B0%B4/%E5%8E%9F%E7%AE%B1-%E7%BD%90%E8%A3%9D%E5%8F%AF%E5%8F%A3%E5%8F%AF%E6%A8%82%E6%B1%BD%E6%B0%B4-%E6%96%B0%E8%88%8A%E5%8C%85%E8%A3%9D%E9%9A%A8%E6%A9%9F%E7%99%BC%E9%80%81/p/H0888001_S_P10021200"
 HKTVMALL_PRICE_LIMIT = 79.90
@@ -1098,6 +1100,11 @@ def canonical_jetsotoday_id(value):
     return f"{scheme}://{netloc}{path}{('?' + parts.query) if parts.query else ''}"
 
 
+def normalize_jetsotoday_title(value):
+    """Create a stable comparison key for duplicate JetsoToday titles."""
+    return " ".join(str(value or "").casefold().split())
+
+
 def parse_jetsotoday_feed(payload):
     """Parse JetsoToday WordPress RSS entries into newest-first records."""
     if isinstance(payload, bytes):
@@ -1449,6 +1456,51 @@ def fetch_jetsoclub_article_text(item):
     return fetch_jetsoclub_article_content(item)["text"]
 
 
+def extract_jetsotoday_page_date(raw_html, visible_text=""):
+    """Extract the article publication date from page metadata or leading text."""
+    candidates = []
+    metadata_patterns = (
+        r"(?:datePublished|article:published_time|published_time)\s*[\"']?\s*[:=]\s*[\"']([^\"']+)",
+        r"(?:datetime|content)\s*=\s*[\"']([^\"']+)[\"'][^>]*(?:datePublished|published|entry-date)",
+    )
+    for pattern in metadata_patterns:
+        candidates.extend(re.findall(pattern, raw_html or "", flags=re.IGNORECASE))
+
+    # JetsoToday pages commonly print the publication date near the beginning
+    # of the article body. Limit this fallback to the leading text so dates
+    # belonging to later promotions are not mistaken for the article date.
+    candidates.extend(re.findall(
+        r"\b20\d{2}[-/.年]\d{1,2}[-/.月]\d{1,2}(?:日)?\b",
+        (visible_text or "")[:1200],
+    ))
+    for raw_value in candidates:
+        value = str(raw_value).strip()
+        normalized = re.sub(r"年|月", "-", value).replace("日", "")
+        normalized = re.sub(r"[/.]", "-", normalized)
+        try:
+            parsed = datetime.fromisoformat(normalized.replace("Z", "+00:00"))
+        except (TypeError, ValueError):
+            try:
+                parsed = parsedate_to_datetime(value)
+            except (TypeError, ValueError, OverflowError):
+                continue
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=HK_TZ)
+        return parsed.astimezone(HK_TZ)
+    return None
+
+
+def jetsotoday_article_is_stale(content):
+    """Return whether page-level publication metadata is beyond the freshness window."""
+    published_at = content.get("published_at") if content else None
+    if not published_at:
+        # If a page exposes no publication date, do not discard it solely on
+        # missing metadata; the RSS identity/date checks still apply.
+        return False
+    age_seconds = (datetime.now(HK_TZ) - published_at).total_seconds()
+    return age_seconds > JETSOTODAY_MAX_ARTICLE_AGE_DAYS * 86400
+
+
 def fetch_jetsotoday_article_content(item):
     """Fetch clean JetsoToday article text and relevant inline image URLs."""
     status, _headers, payload = fetch_jetsoclub_url(
@@ -1464,6 +1516,7 @@ def fetch_jetsotoday_article_content(item):
     text = clean_jetsoclub_article_text(
         "".join(parser.parts), item.get("title", ""), jetso_today=True
     )
+    published_at = extract_jetsotoday_page_date(html_payload, text)
     detail_links = extract_jetsotoday_detail_links(html_payload, item["link"])
     image_urls = list(item.get("image_urls", []))
     # If RSS has no usable image, use the page's featured og:image. Scanning
@@ -1482,6 +1535,7 @@ def fetch_jetsotoday_article_content(item):
         "text": (text or item.get("summary") or fallback_text)[:5000],
         "image_urls": image_urls,
         "detail_links": detail_links,
+        "published_at": published_at,
     }
 
 
@@ -1730,6 +1784,7 @@ def check_jetsotoday(state):
     monitor = state["monitors"]["jetsotoday"]
     monitor.setdefault("seen_guids", [])
     monitor.setdefault("pending_items", [])
+    monitor.setdefault("sent_titles", [])
     monitor.setdefault("status", "Initializing")
     monitor["last_check"] = get_hk_time()
     try:
@@ -1783,14 +1838,27 @@ def check_jetsotoday(state):
     ]
     skip_terms = load_jetsoclub_skip_terms()
     monitor["skip_terms"] = skip_terms
+    sent_title_keys = {
+        normalize_jetsotoday_title(title)
+        for title in monitor.get("sent_titles", [])
+        if normalize_jetsotoday_title(title)
+    }
 
     pending_ids = {item.get("guid") for item in pending}
     kept_pending = []
+    pending_title_keys = set()
     for item in pending:
-        if any(term.casefold() in item.get("title", "").casefold() for term in skip_terms):
+        title_key = normalize_jetsotoday_title(item.get("title"))
+        if (
+            any(term.casefold() in item.get("title", "").casefold() for term in skip_terms)
+            or not title_key
+            or title_key in sent_title_keys
+            or title_key in pending_title_keys
+        ):
             seen.add(item["guid"])
         else:
             kept_pending.append(item)
+            pending_title_keys.add(title_key)
     pending = kept_pending
     pending_ids = {item.get("guid") for item in pending}
 
@@ -1803,6 +1871,7 @@ def check_jetsotoday(state):
         return state
 
     skipped_count = 0
+    duplicate_title_count = 0
     for item in reversed(items):
         if item["guid"] in seen or item["guid"] in pending_ids:
             continue
@@ -1810,12 +1879,23 @@ def check_jetsotoday(state):
             seen.add(item["guid"])
             skipped_count += 1
             continue
+        title_key = normalize_jetsotoday_title(item.get("title"))
+        if not title_key or title_key in sent_title_keys or title_key in pending_title_keys:
+            seen.add(item["guid"])
+            duplicate_title_count += 1
+            continue
         pending.append(item)
+        pending_title_keys.add(title_key)
     pending = pending[-JETSO_MAX_SAVED_GUIDS:]
     monitor["seen_guids"] = list(seen)[-JETSO_MAX_SAVED_GUIDS:]
     monitor["pending_items"] = pending
     if len(pending) < JETSO_BATCH_SIZE:
-        skipped_note = f"; skipped {skipped_count} configured-term title(s)" if skipped_count else ""
+        skipped_notes = []
+        if skipped_count:
+            skipped_notes.append(f"skipped {skipped_count} configured-term title(s)")
+        if duplicate_title_count:
+            skipped_notes.append(f"skipped {duplicate_title_count} duplicate title(s)")
+        skipped_note = f"; {', '.join(skipped_notes)}" if skipped_notes else ""
         monitor["status"] = f"OK: {len(pending)}/{JETSO_BATCH_SIZE} new JetsoToday article(s) queued; waiting for batch{skipped_note}"
         log_event(state, "JETSOTODAY", monitor["status"])
         return state
@@ -1828,15 +1908,32 @@ def check_jetsotoday(state):
     inline_images = []
     image_cids = {}
     total_image_bytes = 0
+    fresh_batch = []
     for index, item in enumerate(batch):
         try:
             if index:
                 time.sleep(JETSO_ARTICLE_DELAY_SECONDS)
             content = fetch_jetsotoday_article_content(item)
+            if jetsotoday_article_is_stale(content):
+                seen.add(item["guid"])
+                published_at = content.get("published_at")
+                log_event(
+                    state,
+                    "JETSOTODAY",
+                    f"Skipped stale article {item['link']} | page date="
+                    f"{published_at.strftime('%Y-%m-%d') if published_at else 'unknown'} | "
+                    f"older than {JETSOTODAY_MAX_ARTICLE_AGE_DAYS} days",
+                )
+                continue
+            fresh_batch.append(item)
             article_contents[item["guid"]] = content
             article_texts[item["guid"]] = content["text"]
         except (HTTPError, URLError, TimeoutError, OSError, RuntimeError) as exc:
             log_event(state, "JETSOTODAY", f"Article text fetch failed for {item['link']}; title/link retained ({str(exc)[:120]})")
+            # Preserve the existing fallback behavior for a current article
+            # whose page temporarily fails; only confirmed stale pages are
+            # removed from the batch.
+            fresh_batch.append(item)
             article_texts[item["guid"]] = item.get("summary", "")
             article_contents[item["guid"]] = {
                 "text": item.get("summary", ""),
@@ -1860,6 +1957,15 @@ def check_jetsotoday(state):
             except (HTTPError, URLError, TimeoutError, OSError, RuntimeError) as exc:
                 log_event(state, "JETSOTODAY", f"Inline image fetch failed for {image_url}; remaining images continue ({str(exc)[:120]})")
 
+    batch = fresh_batch
+    if not batch:
+        monitor["seen_guids"] = list(seen)[-JETSO_MAX_SAVED_GUIDS:]
+        monitor["pending_items"] = pending_remainder
+        monitor["status"] = "OK: stale JetsoToday article(s) discarded; no email sent"
+        save_state(state)
+        log_event(state, "JETSOTODAY", monitor["status"])
+        return state
+
     success = send_html_email(
         "JetsoToday 最新情報",
         build_jetsoclub_email(batch, article_texts, article_contents),
@@ -1874,6 +1980,23 @@ def check_jetsotoday(state):
     seen.update(item["guid"] for item in batch)
     monitor["seen_guids"] = list(seen)[-JETSO_MAX_SAVED_GUIDS:]
     monitor["pending_items"] = pending_remainder
+    sent_titles = [
+        str(title).strip()
+        for title in monitor.get("sent_titles", [])
+        if str(title).strip()
+    ]
+    for item in reversed(batch):
+        title = str(item.get("title") or "").strip()
+        title_key = normalize_jetsotoday_title(title)
+        if not title_key:
+            continue
+        sent_titles = [
+            existing
+            for existing in sent_titles
+            if normalize_jetsotoday_title(existing) != title_key
+        ]
+        sent_titles.append(title)
+    monitor["sent_titles"] = sent_titles[-JETSOTODAY_SENT_TITLE_HISTORY_SIZE:]
     monitor["latest_guid"] = batch[0]["guid"]
     monitor["latest_title"] = batch[0]["title"]
     monitor["status"] = f"ALERTING: JetsoToday digest of {JETSO_BATCH_SIZE} new article(s) sent"

@@ -58,6 +58,12 @@ CHANNELS = {
         "url": "https://www.youtube.com/@Lion哥的投資世界/videos",
         "title_excludes": ["中文字幕", "有片", "廣東話"],
     },
+    "PassionTimeshk2012": {
+        "id": "UCoAf_IAZKhnUb0AajE5VSyA",
+        "url": "https://www.youtube.com/@PassionTimeshk2012/videos",
+        "title_contains": "大香港早晨",
+        "defer_live": True,
+    },
     "hkpeanutscom": {
         "id": "UCsaaqRi_Y0a1-MmdHG7FypQ",
         "url": "https://www.youtube.com/@hkpeanutscom/streams",
@@ -71,6 +77,7 @@ CHANNEL_SUBJECT_PREFIXES = {
     "memeHongKong": "燈神",
     "WhirlingCloudsValley": "陶傑",
     "LionInvestment": "Liongor",
+    "PassionTimeshk2012": "PassionTimes",
     "hkpeanutscom": "花生台",
 }
 STATE_PATH = Path(os.environ.get("YOUTUBE_STATE_FILE", "youtube_state.json"))
@@ -229,8 +236,13 @@ def validate_youtube_api_key() -> None:
     log("YouTube Data API: key validation succeeded; API access is working")
 
 
-def fetch_feed(channel_id: str, live_only: bool = False, channel_name: str = "") -> list[dict]:
-    """Fetch newest uploads, optionally retaining only live-broadcast videos."""
+def fetch_feed(
+    channel_id: str,
+    live_only: bool = False,
+    channel_name: str = "",
+    defer_live: bool = False,
+) -> list[dict]:
+    """Fetch newest uploads, optionally classifying live-broadcast videos."""
     channel_label = channel_name or channel_id
     playlist_id = uploads_playlist_id(channel_id)
     payload = youtube_api_json(
@@ -258,7 +270,7 @@ def fetch_feed(channel_id: str, live_only: bool = False, channel_name: str = "")
                 "url": f"https://www.youtube.com/watch?v={video_id}",
             })
     log(f"{channel_label}: YouTube Data API connected; playlistItems.list returned {len(entries)} candidate(s)")
-    if live_only and entries:
+    if (live_only or defer_live) and entries:
         video_ids = ",".join(item["id"] for item in entries)
         live_payload = youtube_api_json(
             "videos",
@@ -268,16 +280,22 @@ def fetch_feed(channel_id: str, live_only: bool = False, channel_name: str = "")
             },
             f"live-stream classification for {channel_label}",
         )
-        live_ids = {
-            str(item.get("id") or "").strip()
+        live_details = {
+            str(item.get("id") or "").strip(): item.get("liveStreamingDetails") or {}
             for item in live_payload.get("items", [])
             if isinstance(item, dict) and isinstance(item.get("liveStreamingDetails"), dict)
         }
+        live_ids = set(live_details)
         log(
             f"{channel_label}: YouTube Data API connected; videos.list classified "
             f"{len(live_ids)} live-stream candidate(s) from {len(entries)} candidate(s)"
         )
-        entries = [item for item in entries if item["id"] in live_ids]
+        if live_only:
+            entries = [item for item in entries if item["id"] in live_ids]
+        elif defer_live:
+            for item in entries:
+                details = live_details.get(item["id"], {})
+                item["active_live_candidate"] = bool(details) and not details.get("actualEndTime")
     if not entries:
         if live_only:
             return []
@@ -786,12 +804,18 @@ def send_email(channel_name: str, video: dict, audio_path: Path) -> None:
 
 def process_channel(state: dict, channel_name: str, config: dict) -> None:
     live_only = bool(config.get("live_only"))
+    defer_live = bool(config.get("defer_live"))
     channel_state = state["channels"].setdefault(channel_name, {"seen_ids": []})
     was_disabled = (
         channel_state.get("disabled") is True
         or channel_state.get("status") == "disabled by YOUTUBE_DISABLED_CHANNELS"
     )
-    feed_items = fetch_feed(config["id"], live_only=live_only, channel_name=channel_name)
+    feed_items = fetch_feed(
+        config["id"],
+        live_only=live_only,
+        channel_name=channel_name,
+        defer_live=defer_live,
+    )
     if not feed_items:
         if live_only:
             channel_state["disabled"] = False
@@ -845,17 +869,27 @@ def process_channel(state: dict, channel_name: str, config: dict) -> None:
 
     if initializing and not BOOTSTRAP_ALERT:
         # First run is a baseline for every upload, including filtered-out
-        # videos. Do not email historical matches.
-        seen.update(item["id"] for item in feed_items)
+        # videos. Do not email historical matches. Active live candidates are
+        # retained when a channel explicitly uses deferred-live handling so
+        # they can be retried after the broadcast becomes a normal video.
+        baseline_items = [
+            item for item in feed_items
+            if not (defer_live and item.get("active_live_candidate"))
+        ]
+        seen.update(item["id"] for item in baseline_items)
         channel_state["seen_ids"] = list(seen)[-MAX_HISTORY:]
         channel_state["latest_id"] = feed_items[0]["id"]
         channel_state["latest_title"] = feed_items[0]["title"]
         if fresh_baseline:
             channel_state["status"] = (
-                f"fresh baseline initialized with {len(feed_items)} current item(s); no email sent"
+                f"fresh baseline initialized with {len(baseline_items)} current item(s); "
+                f"deferred {len(feed_items) - len(baseline_items)} active live candidate(s); no email sent"
             )
         else:
-            channel_state["status"] = f"initialized with {len(feed_items)} existing item(s); no email sent"
+            channel_state["status"] = (
+                f"initialized with {len(baseline_items)} existing item(s); "
+                f"deferred {len(feed_items) - len(baseline_items)} active live candidate(s); no email sent"
+            )
         save_state(state)
         log(f"{channel_name}: {channel_state['status']}")
         return

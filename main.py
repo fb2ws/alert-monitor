@@ -4,6 +4,7 @@ import os
 import re
 import smtplib
 import time
+import unicodedata
 from datetime import datetime, timedelta, timezone
 from difflib import SequenceMatcher
 from email.mime.image import MIMEImage
@@ -41,8 +42,8 @@ JETSO_IMAGE_RETRY_DELAY_SECONDS = 1.5
 JETSO_MAX_IMAGE_BYTES = 8 * 1024 * 1024
 JETSO_MAX_ARTICLE_IMAGES = 20
 JETSO_MAX_TOTAL_IMAGE_BYTES = 15 * 1024 * 1024
-JETSOTODAY_MAX_ARTICLE_AGE_DAYS = 3
-JETSOTODAY_SENT_TITLE_HISTORY_SIZE = 20
+JETSOTODAY_MAX_ARTICLE_AGE_DAYS = 10
+JETSOTODAY_SENT_TITLE_HISTORY_SIZE = 50
 
 HKTVMALL_PRODUCT_URL = "https://www.hktvmall.com/hktv/zh/main/%E5%8F%AF%E5%8F%A3%E5%8F%AF%E6%A8%82%E5%AE%98%E6%96%B9%E6%97%97%E8%89%A6%E5%BA%97/s/H1108001/%E8%B6%85%E7%B4%9A%E5%B7%BF%E5%A0%B4/%E8%B6%85%E7%B4%9A%E5%B8%82%E5%A0%B4/%E9%A3%B2%E5%93%81-%E5%8D%B3%E6%B2%96%E9%A3%B2%E5%93%81/%E6%B1%BD%E6%B0%B4/%E5%8E%9F%E7%AE%B1-%E7%BD%90%E8%A3%9D%E5%8F%AF%E5%8F%A3%E5%8F%AF%E6%A8%82%E6%B1%BD%E6%B0%B4-%E6%96%B0%E8%88%8A%E5%8C%85%E8%A3%9D%E9%9A%A8%E6%A9%9F%E7%99%BC%E9%80%81/p/H0888001_S_P10021200"
 HKTVMALL_PRICE_LIMIT = 79.90
@@ -1102,7 +1103,8 @@ def canonical_jetsotoday_id(value):
 
 def normalize_jetsotoday_title(value):
     """Create a stable comparison key for duplicate JetsoToday titles."""
-    return " ".join(str(value or "").casefold().split())
+    normalized = unicodedata.normalize("NFKC", str(value or ""))
+    return " ".join(normalized.casefold().split())
 
 
 def parse_jetsotoday_feed(payload):
@@ -1847,6 +1849,7 @@ def check_jetsotoday(state):
     pending_ids = {item.get("guid") for item in pending}
     kept_pending = []
     pending_title_keys = set()
+    duplicate_titles = []
     for item in pending:
         title_key = normalize_jetsotoday_title(item.get("title"))
         if (
@@ -1856,6 +1859,8 @@ def check_jetsotoday(state):
             or title_key in pending_title_keys
         ):
             seen.add(item["guid"])
+            if title_key and title_key in sent_title_keys:
+                duplicate_titles.append((item.get("title", ""), item.get("link", "")))
         else:
             kept_pending.append(item)
             pending_title_keys.add(title_key)
@@ -1883,12 +1888,20 @@ def check_jetsotoday(state):
         if not title_key or title_key in sent_title_keys or title_key in pending_title_keys:
             seen.add(item["guid"])
             duplicate_title_count += 1
+            if title_key and title_key in sent_title_keys:
+                duplicate_titles.append((item.get("title", ""), item.get("link", "")))
             continue
         pending.append(item)
         pending_title_keys.add(title_key)
     pending = pending[-JETSO_MAX_SAVED_GUIDS:]
     monitor["seen_guids"] = list(seen)[-JETSO_MAX_SAVED_GUIDS:]
     monitor["pending_items"] = pending
+    for duplicate_title, duplicate_link in duplicate_titles:
+        log_event(
+            state,
+            "JETSOTODAY",
+            f"Skipped duplicate sent title: {duplicate_title} | {duplicate_link}",
+        )
     if len(pending) < JETSO_BATCH_SIZE:
         skipped_notes = []
         if skipped_count:
@@ -1997,6 +2010,16 @@ def check_jetsotoday(state):
         ]
         sent_titles.append(title)
     monitor["sent_titles"] = sent_titles[-JETSOTODAY_SENT_TITLE_HISTORY_SIZE:]
+    history_text = " | ".join(
+        f"{index}. {title.replace(chr(10), ' ').replace(chr(13), ' ')}"
+        for index, title in enumerate(monitor["sent_titles"], start=1)
+    )
+    log_event(
+        state,
+        "JETSOTODAY",
+        f"Sent-title history ({len(monitor['sent_titles'])}/{JETSOTODAY_SENT_TITLE_HISTORY_SIZE}): "
+        f"{history_text or '(empty)'}",
+    )
     monitor["latest_guid"] = batch[0]["guid"]
     monitor["latest_title"] = batch[0]["title"]
     monitor["status"] = f"ALERTING: JetsoToday digest of {JETSO_BATCH_SIZE} new article(s) sent"

@@ -69,6 +69,7 @@ CHANNELS = {
         "id": "UCsaaqRi_Y0a1-MmdHG7FypQ",
         "url": "https://www.youtube.com/@hkpeanutscom/streams",
         "title_contains": "大君伐",
+        "title_requires_text_before": "| 大君伐",
         "live_only": True,
     },
 }
@@ -817,6 +818,16 @@ def send_email(channel_name: str, video: dict, audio_path: Path) -> None:
     log(f"email accepted: {channel_name} | {video['id']}")
 
 
+def title_waiting_for_edit(video: dict, config: dict) -> bool:
+    """Return whether a configured title marker still lacks its leading text."""
+    marker = str(config.get("title_requires_text_before") or "").strip()
+    if not marker:
+        return False
+    title = str(video.get("title") or "")
+    position = title.casefold().find(marker.casefold())
+    return position >= 0 and not title[:position].strip()
+
+
 def process_channel(state: dict, channel_name: str, config: dict) -> None:
     live_only = bool(config.get("live_only"))
     defer_live = bool(config.get("defer_live"))
@@ -862,16 +873,26 @@ def process_channel(state: dict, channel_name: str, config: dict) -> None:
     title_excludes = [term.strip() for term in configured_excludes if term.strip()]
     if live_only:
         log(f"{channel_name}: live-stream-only API filter enabled")
+    waiting_for_title_edit = [
+        item for item in feed_items
+        if title_waiting_for_edit(item, config)
+    ]
     matching = [
         item for item in feed_items
         if (not title_filter or title_filter.casefold() in item["title"].casefold())
         and all(term.casefold() not in item["title"].casefold() for term in title_excludes)
+        and item not in waiting_for_title_edit
     ]
-    skipped = [item for item in feed_items if item not in matching]
+    skipped = [item for item in feed_items if item not in matching and item not in waiting_for_title_edit]
     if title_filter:
         log(f"{channel_name}: title filter={title_filter!r} | matched={len(matching)} | skipped={len(skipped)}")
     elif title_excludes:
         log(f"{channel_name}: title exclusions={title_excludes!r} | matched={len(matching)} | skipped={len(skipped)}")
+    if waiting_for_title_edit:
+        log(
+            f"{channel_name}: deferred {len(waiting_for_title_edit)} video(s) because the title "
+            "is still awaiting text before the configured marker; will retry later"
+        )
     if title_filter or title_excludes:
         # Permanently remember non-matching uploads. They never enter the
         # email queue and should not be reconsidered on every later run.
@@ -891,6 +912,7 @@ def process_channel(state: dict, channel_name: str, config: dict) -> None:
         baseline_items = [
             item for item in feed_items
             if not (defer_live and item.get("active_live_candidate"))
+            and item not in waiting_for_title_edit
         ]
         seen.update(item["id"] for item in baseline_items)
         channel_state["seen_ids"] = list(seen)[-MAX_HISTORY:]

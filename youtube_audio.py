@@ -604,6 +604,15 @@ def is_youtube_retryable_unavailable_error(error: Exception) -> bool:
     )
 
 
+def is_temporary_email_delivery_error(error: Exception) -> bool:
+    """Recognize temporary SMTP/Gmail rejection responses that should defer."""
+    text = str(error).casefold().replace("’", "'")
+    return (
+        "451" in text
+        and any(marker in text for marker in ("smtp", "gsmtp", "mail server", "temporarily rejected"))
+    ) or "4.3.0 mail server temporarily rejected" in text
+
+
 def is_temporary_detection_error(error: Exception) -> bool:
     """Return whether a temporary YouTube Data API failure should defer one channel."""
     text = str(error).casefold()
@@ -736,7 +745,12 @@ def create_audio(
     if id3_title:
         # Write a UTF-8 ID3v2 title while keeping the attachment filename
         # ASCII-safe for the hkpeanuts iPhone/VLC compatibility workaround.
-        ffmpeg_args[-1:-1] = ["-metadata", f"title={id3_title}"]
+        ffmpeg_args[-1:-1] = [
+            "-id3v2_version", "3",
+            "-write_id3v1", "1",
+            "-metadata", f"title={id3_title}",
+            "-metadata:s:a:0", f"title={id3_title}",
+        ]
     run_command(ffmpeg_args, 10 * 60)
     if not output.exists() or output.stat().st_size == 0:
         raise RuntimeError("FFmpeg produced no audio file")
@@ -827,6 +841,7 @@ def process_channel(state: dict, channel_name: str, config: dict) -> None:
 
     channel_state["disabled"] = False
     retry_counts = channel_state.setdefault("retry_counts", {})
+    email_retry_counts = channel_state.setdefault("email_retry_counts", {})
     if channel_name == "memeHongKong":
         log_sponsorblock_timing_summary(channel_state)
     fresh_baseline = was_disabled
@@ -983,6 +998,20 @@ def process_channel(state: dict, channel_name: str, config: dict) -> None:
                 audio_bytes = audio_path.stat().st_size
                 send_email(channel_name, video, audio_path)
         except Exception as exc:
+            if is_temporary_email_delivery_error(exc):
+                email_retry_count = int(email_retry_counts.get(video["id"], 0)) + 1
+                email_retry_counts[video["id"]] = email_retry_count
+                channel_state["status"] = (
+                    f"deferred temporary email delivery failure for {video['id']} "
+                    f"(retry {email_retry_count})"
+                )
+                save_state(state)
+                log(
+                    f"{channel_name}: WARNING deferred {video['id']} because Gmail temporarily "
+                    f"rejected the message (451); retry {email_retry_count} remains enabled; "
+                    "workflow will not be marked failed"
+                )
+                continue
             if is_youtube_retryable_unavailable_error(exc):
                 retry_count = int(retry_counts.get(video["id"], 0)) + 1
                 if retry_count >= MAX_UNAVAILABLE_RETRIES:
@@ -1030,6 +1059,7 @@ def process_channel(state: dict, channel_name: str, config: dict) -> None:
         # earlier successful emails are not sent again on the next run.
         seen.add(video["id"])
         retry_counts.pop(video["id"], None)
+        email_retry_counts.pop(video["id"], None)
         processed += 1
         channel_state["seen_ids"] = list(seen)[-MAX_HISTORY:]
         channel_state["latest_id"] = video["id"]

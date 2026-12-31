@@ -62,6 +62,7 @@ CHANNELS = {
         "id": "UCoAf_IAZKhnUb0AajE5VSyA",
         "url": "https://www.youtube.com/@PassionTimeshk2012/videos",
         "title_contains": "大香港早晨",
+        "title_excludes": ["精華"],
         "defer_live": True,
     },
     "hkpeanutscom": {

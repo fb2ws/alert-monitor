@@ -459,11 +459,27 @@ def check_hktvmall_price(page, state):
                 log_event(state, "HKTVMALL", f"{label}: {product_monitor['status']}")
                 continue
 
-            price_matches = re.findall(
-                r"HKTV\s*[＄$]?\s*([0-9]+(?:,[0-9]{3})*(?:\.\d{1,2})?)",
-                normalized_text,
-                flags=re.IGNORECASE,
-            )
+            price_matches = []
+            try:
+                display_price = page.locator("#kaDisplayPrice").get_attribute("value")
+                if display_price:
+                    price_matches = re.findall(
+                        r"([0-9]+(?:,[0-9]{3})*(?:\.\d{1,2})?)",
+                        display_price,
+                    )
+            except Exception:
+                price_matches = []
+
+            # HKTVmall currently exposes the effective sale price through the
+            # hidden kaDisplayPrice field. Keep a text fallback for layout
+            # changes, but avoid the old HKTV-prefixed-only pattern because the
+            # visible page now renders prices as "$ 79.50" / "$ 79.90".
+            if not price_matches:
+                price_matches = re.findall(
+                    r"(?:HKTV\s*跟貼價|HKTV\s*[＄$]|[＄$])\s*([0-9]+(?:,[0-9]{3})*(?:\.\d{1,2})?)",
+                    normalized_text,
+                    flags=re.IGNORECASE,
+                )
             if not price_matches:
                 product_monitor["status"] = "UNVERIFIED: HKTVmall price was not found; prior price state preserved"
                 results.append(f"{label}: price unverified")

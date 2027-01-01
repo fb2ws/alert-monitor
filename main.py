@@ -45,8 +45,19 @@ JETSO_MAX_TOTAL_IMAGE_BYTES = 15 * 1024 * 1024
 JETSOTODAY_MAX_ARTICLE_AGE_DAYS = 10
 JETSOTODAY_SENT_TITLE_HISTORY_SIZE = 88
 
-HKTVMALL_PRODUCT_URL = "https://www.hktvmall.com/hktv/zh/main/%E5%8F%AF%E5%8F%A3%E5%8F%AF%E6%A8%82%E5%AE%98%E6%96%B9%E6%97%97%E8%89%A6%E5%BA%97/s/H1108001/%E8%B6%85%E7%B4%9A%E5%B7%BF%E5%A0%B4/%E8%B6%85%E7%B4%9A%E5%B8%82%E5%A0%B4/%E9%A3%B2%E5%93%81-%E5%8D%B3%E6%B2%96%E9%A3%B2%E5%93%81/%E6%B1%BD%E6%B0%B4/%E5%8E%9F%E7%AE%B1-%E7%BD%90%E8%A3%9D%E5%8F%AF%E5%8F%A3%E5%8F%AF%E6%A8%82%E6%B1%BD%E6%B0%B4-%E6%96%B0%E8%88%8A%E5%8C%85%E8%A3%9D%E9%9A%A8%E6%A9%9F%E7%99%BC%E9%80%81/p/H0888001_S_P10021200"
-HKTVMALL_PRICE_LIMIT = 79.90
+HKTVMALL_PRODUCTS = (
+    {
+        "key": "coca_cola_official",
+        "label": "Coca-Cola 官方旗艦店產品",
+        "url": "https://www.hktvmall.com/hktv/zh/main/%E5%8F%AF%E5%8F%A3%E5%8F%AF%E6%A8%82%E5%AE%98%E6%96%B9%E6%97%97%E8%89%A6%E5%BA%97/s/H1108001/%E8%B6%85%E7%B4%9A%E5%B7%BF%E5%A0%B4/%E8%B6%85%E7%B4%9A%E5%B8%82%E5%A0%B4/%E9%A3%B2%E5%93%81-%E5%8D%B3%E6%B2%96%E9%A3%B2%E5%93%81/%E6%B1%BD%E6%B0%B4/%E5%8E%9F%E7%AE%B1-%E7%BD%90%E8%A3%9D%E5%8F%AF%E5%8F%A3%E5%8F%AF%E6%A8%82%E6%B1%BD%E6%B0%B4-%E6%96%B0%E8%88%8A%E5%8C%85%E8%A3%9D%E9%9A%A8%E6%A9%9F%E7%99%BC%E9%80%81/p/H0888001_S_P10021200",
+    },
+    {
+        "key": "coca_cola_24_pack",
+        "label": "Coca-Cola 330ml x 24罐",
+        "url": "https://www.hktvmall.com/hktv/zh/main/%E9%A6%99%E6%B8%AF%E7%B6%B2%E4%B8%8A%E8%97%A5%E5%A6%9D%E8%B6%85%E5%B8%82/s/B0961005/%E8%B6%85%E7%B4%9A%E5%B7%BF%E5%A0%B4/%E8%B6%85%E7%B4%9A%E5%B8%82%E5%A0%B4/%E9%A3%B2%E5%93%81-%E5%8D%B3%E6%B2%96%E9%A3%B2%E5%93%81/%E6%B1%BD%E6%B0%B4/%E5%8E%9F%E7%AE%B1-%E5%8F%AF%E5%8F%A3%E5%8F%AF%E6%A8%82%E7%BD%90%E8%A3%9D-330ml-x-24%E7%BD%90%E6%9C%80%E4%BD%B3%E4%BD%BF%E7%94%A8%E6%97%A5%E6%9C%9F202712/p/B0961005_S_4890008100309_24",
+    },
+)
+HKTVMALL_PRICE_LIMIT = 79.00
 HKTVMALL_HTTP_TIMEOUT = 45_000
 
 
@@ -415,69 +426,101 @@ def check_owndays(page, state):
 # HKTVmall: alert once when the monitored product drops below the price limit
 # -----------------------------------------------------------------------------
 def check_hktvmall_price(page, state):
-    """Read the public HKTVmall product page and alert on a price crossing."""
+    """Read both monitored HKTVmall products and alert below the price limit."""
     monitor = state["monitors"]["hktvmall"]
-    monitor.setdefault("below_threshold", False)
     monitor.setdefault("status", "Initializing")
     monitor["last_check"] = get_hk_time()
+    product_states = monitor.setdefault("products", {})
+    results = []
 
-    try:
-        response = page.goto(HKTVMALL_PRODUCT_URL, timeout=HKTVMALL_HTTP_TIMEOUT, wait_until="domcontentloaded")
-        page.locator("body").wait_for(state="visible", timeout=15000)
-        visible_text = page.locator("body").inner_text(timeout=15000)
-        normalized_text = shorten(visible_text, 100000)
-        update_fetch_details(monitor, response, page, normalized_text, HKTVMALL_PRODUCT_URL)
+    for product in HKTVMALL_PRODUCTS:
+        key = product["key"]
+        label = product["label"]
+        url = product["url"]
+        product_monitor = product_states.setdefault(key, {})
+        if "below_threshold" not in product_monitor:
+            # Preserve the old single-product state during the one-time migration.
+            product_monitor["below_threshold"] = bool(
+                key == HKTVMALL_PRODUCTS[0]["key"] and monitor.get("below_threshold", False)
+            )
+        product_monitor.setdefault("status", "Initializing")
+        product_monitor["last_check"] = monitor["last_check"]
 
-        if page_looks_blocked(page, normalized_text):
-            monitor["status"] = "BLOCKED: HKTVmall showed a CAPTCHA/access check; prior price state preserved"
-            log_event(state, "HKTVMALL", monitor["status"])
-            return state
+        try:
+            response = page.goto(url, timeout=HKTVMALL_HTTP_TIMEOUT, wait_until="domcontentloaded")
+            page.locator("body").wait_for(state="visible", timeout=15000)
+            visible_text = page.locator("body").inner_text(timeout=15000)
+            normalized_text = shorten(visible_text, 100000)
+            update_fetch_details(product_monitor, response, page, normalized_text, url)
 
-        price_matches = re.findall(
-            r"HKTV\s*[＄$]?\s*([0-9]+(?:,[0-9]{3})*(?:\.\d{1,2})?)",
-            normalized_text,
-            flags=re.IGNORECASE,
-        )
-        if not price_matches:
-            monitor["status"] = "UNVERIFIED: HKTVmall price was not found; prior price state preserved"
-            log_event(state, "HKTVMALL", monitor["status"])
-            return state
+            if page_looks_blocked(page, normalized_text):
+                product_monitor["status"] = "BLOCKED: HKTVmall showed a CAPTCHA/access check; prior price state preserved"
+                results.append(f"{label}: blocked")
+                log_event(state, "HKTVMALL", f"{label}: {product_monitor['status']}")
+                continue
 
-        price = float(price_matches[0].replace(",", ""))
-        below_threshold = price < HKTVMALL_PRICE_LIMIT
-        monitor["last_price_hkd"] = price
-        monitor["price_limit_hkd"] = HKTVMALL_PRICE_LIMIT
+            price_matches = re.findall(
+                r"HKTV\s*[＄$]?\s*([0-9]+(?:,[0-9]{3})*(?:\.\d{1,2})?)",
+                normalized_text,
+                flags=re.IGNORECASE,
+            )
+            if not price_matches:
+                product_monitor["status"] = "UNVERIFIED: HKTVmall price was not found; prior price state preserved"
+                results.append(f"{label}: price unverified")
+                log_event(state, "HKTVMALL", f"{label}: {product_monitor['status']}")
+                continue
 
-        if not below_threshold:
-            monitor["below_threshold"] = False
-            monitor["status"] = f"OK: HKTVmall price HK${price:.2f}; threshold is below HK${HKTVMALL_PRICE_LIMIT:.2f}"
-            log_event(state, "HKTVMALL", monitor["status"])
-            return state
+            price = float(price_matches[0].replace(",", ""))
+            below_threshold = price < HKTVMALL_PRICE_LIMIT
+            product_monitor["last_price_hkd"] = price
+            product_monitor["price_limit_hkd"] = HKTVMALL_PRICE_LIMIT
 
-        if monitor["below_threshold"]:
-            monitor["status"] = f"OK: HKTVmall price remains below threshold at HK${price:.2f}; alert already sent"
-            log_event(state, "HKTVMALL", monitor["status"])
-            return state
+            if not below_threshold:
+                product_monitor["below_threshold"] = False
+                product_monitor["status"] = (
+                    f"OK: HKTVmall price HK${price:.2f}; threshold is below "
+                    f"HK${HKTVMALL_PRICE_LIMIT:.2f}"
+                )
+                results.append(f"{label}: HK${price:.2f} (not below threshold)")
+                log_event(state, "HKTVMALL", f"{label}: {product_monitor['status']}")
+                continue
 
-        success = send_email(
-            f"[ALERT] HKTVmall Coca-Cola price below HK${HKTVMALL_PRICE_LIMIT:.2f}",
-            f"The monitored HKTVmall product is below your price threshold.\n\n"
-            f"Product: {HKTVMALL_PRODUCT_URL}\n"
-            f"Current price: HK${price:.2f}\n"
-            f"Alert threshold: below HK${HKTVMALL_PRICE_LIMIT:.2f}\n\n"
-            f"Checked: {get_hk_time()}",
-        )
-        if success:
-            monitor["below_threshold"] = True
-            monitor["status"] = f"ALERTING: HKTVmall price HK${price:.2f} is below threshold; email sent"
-            log_event(state, "HKTVMALL", monitor["status"])
-        else:
-            monitor["status"] = f"EMAIL FAILED: HKTVmall price HK${price:.2f} is below threshold; will retry"
-            log_event(state, "HKTVMALL", monitor["status"])
-    except Exception as exc:
-        monitor["status"] = f"ERROR: HKTVmall fetch/check failed; prior price state preserved ({str(exc)[:120]})"
-        log_event(state, "HKTVMALL", monitor["status"])
+            if product_monitor["below_threshold"]:
+                product_monitor["status"] = (
+                    f"OK: HKTVmall price remains below threshold at HK${price:.2f}; "
+                    "alert already sent"
+                )
+                results.append(f"{label}: HK${price:.2f} (already alerted)")
+                log_event(state, "HKTVMALL", f"{label}: {product_monitor['status']}")
+                continue
 
+            success = send_email(
+                f"[ALERT] HKTVmall {label} below HK${HKTVMALL_PRICE_LIMIT:.2f}",
+                f"The monitored HKTVmall product is below your price threshold.\n\n"
+                f"Product: {label}\n"
+                f"Link: {url}\n"
+                f"Current price: HK${price:.2f}\n"
+                f"Alert threshold: below HK${HKTVMALL_PRICE_LIMIT:.2f}\n\n"
+                f"Checked: {get_hk_time()}",
+            )
+            if success:
+                product_monitor["below_threshold"] = True
+                product_monitor["status"] = f"ALERTING: HKTVmall price HK${price:.2f} is below threshold; email sent"
+                results.append(f"{label}: HK${price:.2f} (alert sent)")
+                log_event(state, "HKTVMALL", f"{label}: {product_monitor['status']}")
+            else:
+                product_monitor["status"] = f"EMAIL FAILED: HKTVmall price HK${price:.2f} is below threshold; will retry"
+                results.append(f"{label}: email failed")
+                log_event(state, "HKTVMALL", f"{label}: {product_monitor['status']}")
+        except Exception as exc:
+            product_monitor["status"] = (
+                f"ERROR: HKTVmall fetch/check failed; prior price state preserved "
+                f"({str(exc)[:120]})"
+            )
+            results.append(f"{label}: error")
+            log_event(state, "HKTVMALL", f"{label}: {product_monitor['status']}")
+
+    monitor["status"] = " | ".join(results) if results else "No HKTVmall products checked"
     return state
 
 

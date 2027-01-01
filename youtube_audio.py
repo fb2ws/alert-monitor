@@ -47,6 +47,7 @@ CHANNELS = {
         "id": "UCu_YquoQYKR3GpP82TO-zRw",
         "url": "https://www.youtube.com/@memehongkong/videos",
         "title_contains": "蕭若元",
+        "title_excludes": ["書房"],
     },
     "WhirlingCloudsValley": {
         "id": "UCCVFgDdTfiGxQ695BxMBMUg",
@@ -71,6 +72,7 @@ CHANNELS = {
         "title_contains": "大君伐",
         "title_requires_text_before": "| 大君伐",
         "live_only": True,
+        "max_new_videos_per_run": 4,
     },
 }
 CHANNEL_SUBJECT_PREFIXES = {
@@ -831,6 +833,7 @@ def title_waiting_for_edit(video: dict, config: dict) -> bool:
 def process_channel(state: dict, channel_name: str, config: dict) -> None:
     live_only = bool(config.get("live_only"))
     defer_live = bool(config.get("defer_live"))
+    channel_max_new = max(1, int(config.get("max_new_videos_per_run", MAX_NEW_VIDEOS_PER_RUN)))
     channel_state = state["channels"].setdefault(channel_name, {"seen_ids": []})
     was_disabled = (
         channel_state.get("disabled") is True
@@ -937,7 +940,7 @@ def process_channel(state: dict, channel_name: str, config: dict) -> None:
     )
     if not seen and BOOTSTRAP_ALERT:
         # Explicit test/opt-in mode: process the newest item first.
-        unseen = [item for item in matching if item["id"] not in seen][:MAX_NEW_VIDEOS_PER_RUN]
+        unseen = [item for item in matching if item["id"] not in seen][:channel_max_new]
     else:
         # Normal mode processes a backlog oldest-first so delivery order is
         # chronological when more than one upload is waiting.
@@ -969,12 +972,12 @@ def process_channel(state: dict, channel_name: str, config: dict) -> None:
         log(f"{channel_name}: no new videos")
         return
 
-    log(f"{channel_name}: queued={len(unseen)}; this run will process up to {MAX_NEW_VIDEOS_PER_RUN}")
+    log(f"{channel_name}: queued={len(unseen)}; this run will process up to {channel_max_new}")
     processed = 0
     deferred = 0
     deferred_premieres = 0
     deferred_live = 0
-    for video in unseen[:MAX_NEW_VIDEOS_PER_RUN]:
+    for video in unseen[:channel_max_new]:
         log(f"{channel_name}: processing {video['id']} | {video['title']}")
         try:
             metadata = inspect_video(video)
